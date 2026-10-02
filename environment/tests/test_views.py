@@ -1,3 +1,4 @@
+import json
 from unittest import skipIf
 from unittest.mock import patch
 
@@ -5,7 +6,11 @@ from django.conf import settings
 from django.test import TestCase, override_settings
 from django.urls import reverse
 
-from environment.entities import ResearchWorkspace, WorkspaceStatus
+from environment.entities import (
+    ResearchWorkspace,
+    SimplifiedResearchWorkspace,
+    WorkspaceStatus,
+)
 from environment.exceptions import (
     BillingVerificationFailed,
     GetAvailableEnvironmentsFailed,
@@ -14,7 +19,16 @@ from environment.tests.helpers import (
     create_user_with_cloud_identity,
     create_user_without_cloud_identity,
 )
-from environment.tests.test_services import ActiveProjectFixtureMixin
+from environment.models import GCPRegion, InstanceType, VMInstance
+from environment.services import (
+    COLLABORATOR_DRAFT_PROJECT_MESSAGE,
+    COLLABORATOR_INVALID_PROJECT_MESSAGE,
+)
+from environment.tests.test_services import (
+    ActiveProjectFixtureMixin,
+    CollaboratorFixtureMixin,
+)
+from environment.views import COLLABORATOR_CHECK_FAILED_MESSAGE
 
 
 @skipIf(
@@ -271,3 +285,347 @@ class CreateResearchEnvironmentDraftChoicesTestCase(
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.context["form"].errors.get("project_id"))
         mock_create.assert_not_called()
+
+
+@skipIf(
+    not settings.ENABLE_CLOUD_RESEARCH_ENVIRONMENTS,
+    "Research environments are disabled",
+)
+class ValidateCollaboratorProjectAccessTestCase(
+    CollaboratorFixtureMixin, ActiveProjectFixtureMixin, TestCase
+):
+    """The "Add User" pre-check on the creation page answers every request with
+    a JSON verdict: the page shows `error` only on a 200."""
+
+    url = reverse("validate_collaborator_project_access")
+
+    def setUp(self):
+        self._collaborator_fixtures()
+        self.client.force_login(user=create_user_with_cloud_identity())
+
+    def _check(self, project_id, collaborator_email="collaborator@example.com"):
+        response = self.client.get(
+            self.url,
+            {"collaborator_email": collaborator_email, "project_id": project_id},
+        )
+        self.assertEqual(response.status_code, 200)
+        return response.json()
+
+    def test_prefixed_published_id_with_access_is_valid(self):
+        # The 3.2.26+ dropdown value for a known collaborator: this raised
+        # ValueError in the integer lookup and returned a 500.
+        verdict = self._check(f"published:{self.open_project.id}")
+
+        self.assertEqual(verdict, {"valid": True})
+
+    def test_bare_integer_is_valid(self):
+        verdict = self._check(str(self.open_project.id))
+
+        self.assertEqual(verdict, {"valid": True})
+
+    def test_collaborator_without_access_is_invalid(self):
+        verdict = self._check(f"published:{self.credentialed_project.id}")
+
+        self.assertFalse(verdict["valid"])
+        self.assertIn("cannot be added as a collaborator", verdict["error"])
+
+    def test_unknown_email_is_valid(self):
+        verdict = self._check(
+            f"published:{self.credentialed_project.id}", "nobody@example.com"
+        )
+
+        self.assertEqual(verdict, {"valid": True})
+
+    def test_active_id_is_invalid(self):
+        draft = self._create_draft_for(self.collaborator)
+
+        verdict = self._check(f"active:{draft.id}")
+
+        self.assertEqual(
+            verdict, {"valid": False, "error": COLLABORATOR_DRAFT_PROJECT_MESSAGE}
+        )
+
+    def test_malformed_project_id_is_invalid(self):
+        for project_id in ("published:abc", "draft:9", ""):
+            with self.subTest(project_id=project_id):
+                verdict = self._check(project_id)
+
+                self.assertEqual(
+                    verdict,
+                    {"valid": False, "error": COLLABORATOR_INVALID_PROJECT_MESSAGE},
+                )
+
+    def test_missing_project_id_is_invalid(self):
+        response = self.client.get(
+            self.url, {"collaborator_email": "collaborator@example.com"}
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {"valid": False, "error": COLLABORATOR_INVALID_PROJECT_MESSAGE},
+        )
+
+    @patch(
+        "environment.services.check_collaborator_project_access",
+        side_effect=RuntimeError("boom"),
+    )
+    def test_unexpected_error_is_logged_and_answered(self, _mock_check):
+        with self.assertLogs("environment.views", level="ERROR") as logs:
+            verdict = self._check(f"published:{self.open_project.id}")
+
+        self.assertEqual(
+            verdict, {"valid": False, "error": COLLABORATOR_CHECK_FAILED_MESSAGE}
+        )
+        self.assertIn("RuntimeError: boom", logs.output[0])
+
+
+class VMInstanceFixtureMixin:
+    def _vm_instance(self):
+        region, _created = GCPRegion.objects.get_or_create(region="us-central1")
+        instance_type, _created = InstanceType.objects.get_or_create(
+            family="general", value="n1"
+        )
+        return VMInstance.objects.create(
+            instance_type=instance_type,
+            machine_type="standard",
+            cpu=2,
+            memory=7.5,
+            region=region,
+            price=0.1,
+        )
+
+
+@skipIf(
+    not settings.ENABLE_CLOUD_RESEARCH_ENVIRONMENTS,
+    "Research environments are disabled",
+)
+class CreateResearchEnvironmentCollaboratorsTestCase(
+    CollaboratorFixtureMixin, VMInstanceFixtureMixin, TestCase
+):
+    """The creation POST applies the same collaborator check as the pre-check,
+    so a request that skips the page's script cannot add a collaborator."""
+
+    def setUp(self):
+        self._collaborator_fixtures()
+        self.client.force_login(user=create_user_with_cloud_identity())
+        self.vm_instance = self._vm_instance()
+        self.url = reverse(
+            "create_research_environment", kwargs={"workspace_id": "ws-1"}
+        )
+        workspace = ResearchWorkspace(
+            gcp_project_id="ws-1",
+            gcp_billing_id="billing-1",
+            status=WorkspaceStatus.CREATED,
+            is_owner=True,
+            workbenches=[],
+        )
+        patchers = (
+            patch("environment.services.get_workspaces_list", return_value=[workspace]),
+            patch("environment.services.get_shared_workspaces_list", return_value=[]),
+            patch(
+                "environment.services.get_available_projects",
+                return_value=[self.open_project, self.credentialed_project],
+            ),
+        )
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _post(self, project, collaborators):
+        return self.client.post(
+            self.url,
+            {
+                "region": "us-central1",
+                "project_id": f"published:{project.id}",
+                "machine_type": str(self.vm_instance.id),
+                "environment_type": "collaborative",
+                "disk_size": 0,
+                "gpu_accelerator": "",
+                "users_list": json.dumps(collaborators),
+            },
+        )
+
+    @patch("environment.services.create_research_environment")
+    def test_creates_with_collaborators_who_have_access(self, mock_create):
+        response = self._post(self.open_project, ["collaborator@example.com"])
+
+        self.assertRedirects(
+            response, reverse("research_environments"), fetch_redirect_response=False
+        )
+        mock_create.assert_called_once()
+        self.assertEqual(
+            mock_create.call_args.kwargs["collaborators"], ["collaborator@example.com"]
+        )
+        self.assertEqual(mock_create.call_args.kwargs["project"], self.open_project)
+
+    @patch("environment.services.create_research_environment")
+    def test_refuses_a_collaborator_without_access(self, mock_create):
+        response = self._post(self.credentialed_project, ["collaborator@example.com"])
+
+        self.assertEqual(response.status_code, 200)
+        mock_create.assert_not_called()
+        self.assertIn(
+            "cannot be added as a collaborator",
+            " ".join(str(message) for message in response.context["messages"]),
+        )
+
+
+@skipIf(
+    not settings.ENABLE_CLOUD_RESEARCH_ENVIRONMENTS,
+    "Research environments are disabled",
+)
+class ReactCreateResearchEnvironmentProjectIdTestCase(
+    CollaboratorFixtureMixin, VMInstanceFixtureMixin, TestCase
+):
+    """The JSON create path offers published datasets only and parses the
+    dropdown value with the same rules as the page."""
+
+    def setUp(self):
+        self._collaborator_fixtures()
+        self.user = create_user_with_cloud_identity()
+        self.client.force_login(user=self.user)
+        self.vm_instance = self._vm_instance()
+        self.url = reverse(
+            "react_views.create_research_environment",
+            kwargs={"workspace_project_id": "ws-1"},
+        )
+        patchers = (
+            patch(
+                "environment.services.get_simplified_workspace",
+                return_value=SimplifiedResearchWorkspace(
+                    gcp_project_id="ws-1",
+                    status=WorkspaceStatus.CREATED,
+                    owner="bar",
+                ),
+            ),
+            patch("environment.services.get_workspaces_list", return_value=[]),
+        )
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _post(self, project_id, collaborators=()):
+        return self.client.post(
+            self.url,
+            json.dumps(
+                {
+                    "user_id": self.user.id,
+                    "project_id": project_id,
+                    "region": "us-central1",
+                    "machine_type": str(self.vm_instance.id),
+                    "environment_type": "collaborative",
+                    "disk_size": 0,
+                    "gpu_accelerator": "",
+                    "users_list": json.dumps(list(collaborators)),
+                }
+            ),
+            content_type="application/json",
+        )
+
+    @patch("environment.services.create_research_environment")
+    def test_accepts_prefixed_and_bare_published_ids(self, mock_create):
+        for project_id in (f"published:{self.open_project.id}", self.open_project.id):
+            with self.subTest(project_id=project_id):
+                mock_create.reset_mock()
+
+                response = self._post(project_id, ["collaborator@example.com"])
+
+                self.assertEqual(response.status_code, 202)
+                self.assertEqual(
+                    mock_create.call_args.kwargs["project"], self.open_project
+                )
+
+    @patch("environment.services.create_research_environment")
+    def test_refuses_a_draft_id(self, mock_create):
+        # Used to be read as the published project with the same number.
+        response = self._post(f"active:{self.open_project.id}")
+
+        self.assertEqual(response.status_code, 400)
+        mock_create.assert_not_called()
+
+    @patch("environment.services.create_research_environment")
+    def test_refuses_malformed_and_unknown_ids(self, mock_create):
+        missing_id = self.credentialed_project.id + 1000
+        for project_id in ("published:abc", None, f"published:{missing_id}"):
+            with self.subTest(project_id=project_id):
+                response = self._post(project_id)
+
+                self.assertEqual(response.status_code, 400)
+        mock_create.assert_not_called()
+
+    @patch("environment.services.create_research_environment")
+    def test_refuses_a_collaborator_without_access(self, mock_create):
+        response = self._post(
+            f"published:{self.credentialed_project.id}", ["collaborator@example.com"]
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("cannot be added as a collaborator", response.json()["error"])
+        mock_create.assert_not_called()
+
+
+@skipIf(
+    not settings.ENABLE_CLOUD_RESEARCH_ENVIRONMENTS,
+    "Research environments are disabled",
+)
+class ManageCollaborativeEnvironmentAddCollaboratorTestCase(
+    CollaboratorFixtureMixin, TestCase
+):
+    """The management page's URL carries the bare published primary key."""
+
+    def setUp(self):
+        self._collaborator_fixtures()
+        self.owner = create_user_with_cloud_identity()
+        self.client.force_login(user=self.owner)
+        patchers = (
+            patch("environment.services.get_workbench_collaborators", return_value=[]),
+            patch("environment.services.get_workbench_notifications", return_value=[]),
+        )
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _url(self, project_id):
+        return reverse(
+            "manage_collaborative_environment",
+            kwargs={
+                "workspace_project_id": "ws-1",
+                "environment_name": "wb-1",
+                "workbench_owner_username": self.owner.username,
+                "service_account_name": "sa-1",
+                "project_id": project_id,
+            },
+        )
+
+    @patch("environment.services.add_workbench_collaborator")
+    def test_bare_integer_adds_a_collaborator_with_access(self, mock_add):
+        url = self._url(str(self.open_project.id))
+
+        response = self.client.post(
+            url,
+            {
+                "action": "add_collaborator",
+                "collaborator_email": "collaborator@example.com",
+            },
+        )
+
+        self.assertRedirects(response, url, fetch_redirect_response=False)
+        mock_add.assert_called_once()
+
+    @patch("environment.services.add_workbench_collaborator")
+    def test_malformed_project_id_is_reported_not_raised(self, mock_add):
+        response = self.client.post(
+            self._url("published:abc"),
+            {
+                "action": "add_collaborator",
+                "collaborator_email": "collaborator@example.com",
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        mock_add.assert_not_called()
+        self.assertIn(
+            COLLABORATOR_INVALID_PROJECT_MESSAGE,
+            [str(message) for message in response.context["messages"]],
+        )

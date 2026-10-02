@@ -221,8 +221,19 @@ def create_research_environment(request, workspace_project_id):
 
     if not workspace.status == WorkspaceStatus.CREATED:
         return HttpResponse("Workspace is not available", status=406)
-    project_pk = str(data["project_id"]).rpartition(":")[2]
-    project = PublishedProject.objects.get(id=project_pk)
+    # This path offers published datasets only. A draft id is refused rather
+    # than read as the published project that happens to share its number.
+    try:
+        kind, project_pk = services.parse_selectable_project_id(data.get("project_id"))
+    except ValueError:
+        return JsonResponse({"error": "Select a valid project."}, status=400)
+    if kind != "published":
+        return JsonResponse(
+            {"error": "Only published datasets can be attached here."}, status=400
+        )
+    project = PublishedProject.objects.filter(id=project_pk).first()
+    if project is None:
+        return JsonResponse({"error": "Select a valid project."}, status=400)
 
     form = CreateResearchEnvironmentForm(
         {**data, "project_id": f"published:{project_pk}"},
@@ -252,7 +263,13 @@ def create_research_environment(request, workspace_project_id):
                 },
                 status=400,
             )
-        project = services.get_project(project_pk)
+        collaborators = form.cleaned_data.get("users_list", [])
+        try:
+            services.check_collaborators_project_access(
+                collaborators, f"published:{project_pk}"
+            )
+        except services.PublishedProjectAccessFailed as e:
+            return JsonResponse({"error": str(e)}, status=400)
         services.create_research_environment(
             user=user,
             project=project,
@@ -262,7 +279,7 @@ def create_research_environment(request, workspace_project_id):
             disk_size=form.cleaned_data.get("disk_size"),
             gpu_accelerator_type=form.cleaned_data.get("gpu_accelerator"),
             sharing_bucket_identifiers=form.cleaned_data.get("shared_bucket"),
-            collaborators=form.cleaned_data.get("users_list", []),
+            collaborators=collaborators,
             region=form.cleaned_data.get("region"),
         )
         return HttpResponse(status=202)

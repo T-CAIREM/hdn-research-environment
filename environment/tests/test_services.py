@@ -28,8 +28,15 @@ from environment.exceptions import (
     InvitedUserIsAccountOwner,
     PublishedProjectAccessFailed,
 )
-from environment.models import BillingAccountSharingInvite, BucketSharingInvite
+from environment.models import (
+    BillingAccountSharingInvite,
+    BucketSharingInvite,
+    CloudIdentity,
+)
 from environment.services import (
+    COLLABORATOR_DRAFT_PROJECT_MESSAGE,
+    COLLABORATOR_EMAIL_REQUIRED_MESSAGE,
+    COLLABORATOR_INVALID_PROJECT_MESSAGE,
     DRAFT_NOT_EDITABLE_MESSAGE,
     DRAFT_WORKBENCHES_DISABLED_MESSAGE,
     UPLOAD_AGREEMENT_REQUIRED_MESSAGE,
@@ -53,10 +60,12 @@ from environment.services import (
     create_shared_bucket,
     delete_shared_bucket,
     check_collaborator_project_access,
+    check_collaborators_project_access,
     get_available_active_projects,
     get_environment_project_pairs_with_expired_access,
     get_selectable_active_projects,
     draft_upload_agreement_accepted,
+    parse_selectable_project_id,
     resolve_selectable_project,
     get_workbench_collaborators,
     add_workbench_collaborator,
@@ -853,63 +862,6 @@ class DeleteSharedBucketTestCase(TestCase):
         )
 
         self.assertIs(result, mock_response)
-
-
-class CheckCollaboratorProjectAccessTestCase(TestCase):
-    @patch("environment.services.get_collaborator_user_by_email")
-    @patch("environment.services.PublishedProject.objects.accessible_by")
-    def test_returns_true_when_user_can_access(
-        self,
-        mock_accessible_by,
-        mock_get_collaborator_user,
-    ):
-        mock_user = Mock()
-
-        mock_get_collaborator_user.return_value = mock_user
-        mock_accessible_by.return_value.filter.return_value.exists.return_value = True
-
-        result = check_collaborator_project_access(
-            collaborator_email="user@healthdatanexus.ai",
-            project_id="proj-abc",
-        )
-
-        mock_get_collaborator_user.assert_called_once_with("user@healthdatanexus.ai")
-        mock_accessible_by.assert_called_once_with(mock_user)
-        mock_accessible_by.return_value.filter.assert_called_once_with(id="proj-abc")
-
-        self.assertTrue(result)
-
-    @patch("environment.services.get_collaborator_user_by_email")
-    def test_returns_none_when_user_not_found(self, mock_get_collaborator_user):
-        mock_get_collaborator_user.return_value = None
-
-        result = check_collaborator_project_access(
-            collaborator_email="ghost@example.com",
-            project_id="proj-123",
-        )
-
-        self.assertIsNone(result)
-
-    @patch("environment.services.get_collaborator_user_by_email")
-    @patch("environment.services.PublishedProject.objects.accessible_by")
-    def test_raises_error_when_user_cannot_access(
-        self,
-        mock_accessible_by,
-        mock_get_collaborator_user,
-    ):
-        mock_user = Mock()
-
-        mock_get_collaborator_user.return_value = mock_user
-        mock_accessible_by.return_value.filter.return_value.exists.return_value = False
-
-        with self.assertRaises(PublishedProjectAccessFailed):
-            check_collaborator_project_access(
-                collaborator_email="user@healthdatanexus.ai",
-                project_id="proj-abc",
-            )
-
-        mock_accessible_by.assert_called_once_with(mock_user)
-        mock_accessible_by.return_value.filter.assert_called_once_with(id="proj-abc")
 
 
 class GetWorkbenchCollaboratorsTestCase(TestCase):
@@ -1982,3 +1934,206 @@ class DraftWorkbenchRenderingTestCase(ActiveProjectFixtureMixin, TestCase):
         )
         # Workbenches created before writable draft mounts shipped report nothing.
         self.assertFalse(self._workspaces(project)[0].workbenches[0].writable)
+
+
+class CollaboratorFixtureMixin:
+    """Real users and published projects: the check reads them through the
+    host's accessible_by contract, so mocks would hide a query that cannot run
+    (a prefixed id in an integer lookup raised ValueError, a 500 on the page).
+    """
+
+    def _published_project(self, slug, access_policy):
+        resource_type, _created = ProjectType.objects.get_or_create(
+            id=99, defaults={"name": "Test type", "description": "Test type"}
+        )
+        return PublishedProject.objects.create(
+            core_project=CoreProject.objects.create(),
+            resource_type=resource_type,
+            title=slug,
+            slug=slug,
+            submission_slug=slug,
+            version="1.0",
+            access_policy=access_policy,
+        )
+
+    def _collaborator_fixtures(self):
+        # The collaborator is not credentialed: open data is accessible,
+        # credentialed data is not. Keyword arguments: the host's create_user
+        # takes (email, password, username).
+        self.collaborator = User.objects.create_user(
+            email="collaborator@example.com",
+            password="collaborator-password",
+            username="collaborator",
+        )
+        CloudIdentity.objects.create(
+            user=self.collaborator,
+            gcp_user_id="collaborator",
+            email="collaborator@example.com",
+        )
+        self.open_project = self._published_project("open-data", AccessPolicy.OPEN)
+        self.credentialed_project = self._published_project(
+            "credentialed-data", AccessPolicy.CREDENTIALED
+        )
+
+
+@skipIf(
+    not settings.ENABLE_CLOUD_RESEARCH_ENVIRONMENTS,
+    "Research environments are disabled",
+)
+class ParseSelectableProjectIdTestCase(TestCase):
+    def test_accepts_the_dropdown_values_and_a_bare_published_id(self):
+        cases = {
+            "published:12": ("published", "12"),
+            "active:7": ("active", "7"),
+            "12": ("published", "12"),
+            12: ("published", "12"),
+            " published:12 ": ("published", "12"),
+        }
+        for value, expected in cases.items():
+            with self.subTest(value=value):
+                self.assertEqual(parse_selectable_project_id(value), expected)
+
+    def test_rejects_malformed_values(self):
+        for value in MALFORMED_PROJECT_IDS:
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    parse_selectable_project_id(value)
+
+
+MALFORMED_PROJECT_IDS = (
+    None,
+    "",
+    " ",
+    "published:",
+    "active:",
+    "published:abc",
+    "published:-1",
+    "published:1.5",
+    "published:9:1",
+    "Published:9",
+    "draft:9",
+    "9a",
+    "published:\u0663",  # ARABIC-INDIC DIGIT THREE: isdigit(), but not a pk
+)
+
+
+@skipIf(
+    not settings.ENABLE_CLOUD_RESEARCH_ENVIRONMENTS,
+    "Research environments are disabled",
+)
+class CheckCollaboratorProjectAccessTestCase(
+    CollaboratorFixtureMixin, ActiveProjectFixtureMixin, TestCase
+):
+    def setUp(self):
+        self._collaborator_fixtures()
+
+    def test_prefixed_published_id_with_access(self):
+        result = check_collaborator_project_access(
+            "collaborator@example.com", f"published:{self.open_project.id}"
+        )
+
+        self.assertIs(result, True)
+
+    def test_bare_integer_is_a_published_id(self):
+        # Pages rendered before 3.2.26, and the collaborative-workbench
+        # management URL, send the bare primary key.
+        result = check_collaborator_project_access(
+            "collaborator@example.com", str(self.open_project.id)
+        )
+
+        self.assertIs(result, True)
+
+    def test_collaborator_without_access_is_refused(self):
+        with self.assertRaisesMessage(
+            PublishedProjectAccessFailed,
+            "User 'collaborator@example.com' cannot be added as a collaborator "
+            "because the user does not have access to the chosen project.",
+        ):
+            check_collaborator_project_access(
+                "collaborator@example.com",
+                f"published:{self.credentialed_project.id}",
+            )
+
+    def test_unknown_published_project_is_refused(self):
+        missing_id = self.credentialed_project.id + 1000
+
+        with self.assertRaises(PublishedProjectAccessFailed):
+            check_collaborator_project_access(
+                "collaborator@example.com", f"published:{missing_id}"
+            )
+
+    def test_email_is_matched_case_insensitively(self):
+        # A differently-cased address is the same cloud identity, so it must
+        # not pass as an unknown user.
+        with self.assertRaises(PublishedProjectAccessFailed):
+            check_collaborator_project_access(
+                " Collaborator@Example.COM ",
+                f"published:{self.credentialed_project.id}",
+            )
+
+    def test_unknown_email_returns_none(self):
+        result = check_collaborator_project_access(
+            "nobody@example.com", f"published:{self.credentialed_project.id}"
+        )
+
+        self.assertIsNone(result)
+
+    def test_active_id_is_refused(self):
+        # Even for the draft's own author: drafts never get collaborators,
+        # because the form refuses a draft on a collaborative workbench.
+        draft = self._create_draft_for(self.collaborator)
+
+        for email in ("collaborator@example.com", "nobody@example.com"):
+            with self.subTest(email=email):
+                with self.assertRaisesMessage(
+                    PublishedProjectAccessFailed, COLLABORATOR_DRAFT_PROJECT_MESSAGE
+                ):
+                    check_collaborator_project_access(email, f"active:{draft.id}")
+
+    def test_malformed_project_id_is_refused(self):
+        for value in MALFORMED_PROJECT_IDS:
+            with self.subTest(value=value):
+                with self.assertRaisesMessage(
+                    PublishedProjectAccessFailed, COLLABORATOR_INVALID_PROJECT_MESSAGE
+                ):
+                    check_collaborator_project_access("collaborator@example.com", value)
+
+    def test_missing_email_is_refused(self):
+        # A blank address must not be looked up: cloud_identity__email=None
+        # would match a user without a cloud identity.
+        User.objects.create_user(
+            email="no-identity@example.com", password="pw", username="no-identity"
+        )
+        for email in (None, "", "   "):
+            with self.subTest(email=email):
+                with self.assertRaisesMessage(
+                    PublishedProjectAccessFailed, COLLABORATOR_EMAIL_REQUIRED_MESSAGE
+                ):
+                    check_collaborator_project_access(
+                        email, f"published:{self.open_project.id}"
+                    )
+
+
+@skipIf(
+    not settings.ENABLE_CLOUD_RESEARCH_ENVIRONMENTS,
+    "Research environments are disabled",
+)
+class CheckCollaboratorsProjectAccessTestCase(CollaboratorFixtureMixin, TestCase):
+    def setUp(self):
+        self._collaborator_fixtures()
+
+    def test_no_collaborators_needs_no_check(self):
+        check_collaborators_project_access([], "published:1")
+        check_collaborators_project_access(None, "published:1")
+
+    def test_every_collaborator_is_checked(self):
+        check_collaborators_project_access(
+            ["collaborator@example.com", "nobody@example.com"],
+            f"published:{self.open_project.id}",
+        )
+
+        with self.assertRaises(PublishedProjectAccessFailed):
+            check_collaborators_project_access(
+                ["nobody@example.com", "collaborator@example.com"],
+                f"published:{self.credentialed_project.id}",
+            )

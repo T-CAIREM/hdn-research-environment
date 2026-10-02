@@ -126,6 +126,23 @@ UPLOAD_AGREEMENT_REQUIRED_MESSAGE = (
     "a workbench: the workbench can write to the project's files."
 )
 
+# Collaborators exist only on collaborative workbenches, and
+# CreateResearchEnvironmentForm.clean refuses a draft on that type, so a draft
+# never has collaborators.
+COLLABORATOR_DRAFT_PROJECT_MESSAGE = (
+    "Collaborators can only be added to a workbench on a published dataset. "
+    "Draft projects cannot be attached to a collaborative workbench."
+)
+
+COLLABORATOR_INVALID_PROJECT_MESSAGE = (
+    "Select a project from the list before adding collaborators."
+)
+
+COLLABORATOR_EMAIL_REQUIRED_MESSAGE = "Enter the collaborator's email address."
+
+# The values the project dropdown offers: "<kind>:<primary key>".
+SELECTABLE_PROJECT_KINDS = ("published", "active")
+
 
 logger = logging.getLogger(__name__)
 
@@ -605,8 +622,27 @@ def get_active_project(project_id: str) -> Any:
     return ActiveProject.objects.get(id=project_id)
 
 
+def parse_selectable_project_id(value: Any) -> Tuple[str, str]:
+    """Split a project dropdown value into its kind and primary key.
+
+    The dropdown offers "published:<pk>" and "active:<pk>". A bare "<pk>" is
+    what pages rendered before 3.2.26 sent, and the collaborative-workbench
+    management URL still carries; it always meant a published project.
+
+    Returns (kind, pk) with pk as a string of ASCII digits. Raises ValueError
+    for anything else.
+    """
+    text = "" if value is None else str(value).strip()
+    kind, separator, pk = text.partition(":")
+    if not separator:
+        kind, pk = "published", text
+    if kind not in SELECTABLE_PROJECT_KINDS or not (pk.isascii() and pk.isdigit()):
+        raise ValueError(f"Not a project selection: {value!r}")
+    return kind, pk
+
+
 def resolve_selectable_project(value: str) -> Any:
-    kind, _, project_id = value.partition(":")
+    kind, project_id = parse_selectable_project_id(value)
     if kind == "active":
         if not draft_workbenches_enabled():
             raise EnvironmentCreationFailed(DRAFT_WORKBENCHES_DISABLED_MESSAGE)
@@ -618,27 +654,59 @@ def resolve_selectable_project(value: str) -> Any:
 
 
 def get_collaborator_user_by_email(email: str):
+    # Cloud identity addresses are case-insensitive: an exact match would let
+    # "Alice@..." skip the access check as an unknown user.
     return (
         UserModel.objects.only("id", "is_credentialed")
-        .filter(cloud_identity__email=email)
+        .filter(cloud_identity__email__iexact=email)
         .first()
     )
 
 
-def check_collaborator_project_access(collaborator_email: str, project_id: str) -> bool:
+def check_collaborator_project_access(
+    collaborator_email: str, project_id: str
+) -> Optional[bool]:
+    """Whether a collaborator may join a workbench on the selected project.
+
+    `project_id` is a project dropdown value ("published:<pk>", "active:<pk>",
+    or a bare published "<pk>"). Returns True when the collaborator is a user
+    with access to the published project, and None when no user has that cloud
+    identity address. Raises PublishedProjectAccessFailed, with a message for
+    the user, when the collaborator cannot be added: no access, a draft
+    project, or a malformed value.
+    """
+    try:
+        kind, pk = parse_selectable_project_id(project_id)
+    except ValueError:
+        raise PublishedProjectAccessFailed(COLLABORATOR_INVALID_PROJECT_MESSAGE)
+    if kind == "active":
+        raise PublishedProjectAccessFailed(COLLABORATOR_DRAFT_PROJECT_MESSAGE)
+
+    collaborator_email = str(collaborator_email or "").strip()
+    if not collaborator_email:
+        raise PublishedProjectAccessFailed(COLLABORATOR_EMAIL_REQUIRED_MESSAGE)
+
     collaborator_user = get_collaborator_user_by_email(collaborator_email)
     if not collaborator_user:
-        return
+        return None
 
     if (
         not PublishedProject.objects.accessible_by(collaborator_user)
-        .filter(id=project_id)
+        .filter(id=pk)
         .exists()
     ):
         raise PublishedProjectAccessFailed(
-            f"User '{collaborator_email}' cannoft be added as a collaborator because the user does not have access to the chosen project."
+            f"User '{collaborator_email}' cannot be added as a collaborator because the user does not have access to the chosen project."
         )
     return True
+
+
+def check_collaborators_project_access(
+    collaborator_emails: Iterable[str], project_id: str
+) -> None:
+    """The create-time counterpart of the per-email pre-check on the form."""
+    for collaborator_email in collaborator_emails or ():
+        check_collaborator_project_access(collaborator_email, project_id)
 
 
 def _get_projects_for_environments(

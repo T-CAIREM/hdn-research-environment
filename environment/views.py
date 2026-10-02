@@ -1,5 +1,6 @@
 import concurrent
 import json
+import logging
 import re
 from collections import namedtuple
 
@@ -62,6 +63,13 @@ from environment.models import (
 from environment.utilities import user_has_cloud_identity
 
 User = get_user_model()
+
+logger = logging.getLogger(__name__)
+
+COLLABORATOR_CHECK_FAILED_MESSAGE = (
+    "Could not check this collaborator's access to the project. Please try "
+    "again, or contact support if it keeps failing."
+)
 
 
 ProjectedWorkbenchCost = namedtuple("ProjectedWorkbenchCost", "resource cost")
@@ -355,6 +363,10 @@ def create_research_environment(request, workspace_id):
             )
             if new_cpu_usage <= constants.MAX_CPU_USAGE:
                 try:
+                    collaborators = form.cleaned_data.get("users_list", [])
+                    services.check_collaborators_project_access(
+                        collaborators, form.cleaned_data["project_id"]
+                    )
                     project = services.resolve_selectable_project(
                         form.cleaned_data["project_id"]
                     )
@@ -369,7 +381,7 @@ def create_research_environment(request, workspace_id):
                         sharing_bucket_identifiers=form.cleaned_data.get(
                             "shared_bucket"
                         ),
-                        collaborators=form.cleaned_data.get("users_list", []),
+                        collaborators=collaborators,
                         region=form.cleaned_data["region"],
                     )
                     messages.info(
@@ -377,7 +389,10 @@ def create_research_environment(request, workspace_id):
                         "Workbench creation has been started - it takes between 3 and 10 minutes based on the selected configuration.",
                     )
                     return redirect("research_environments")
-                except EnvironmentCreationFailed as e:
+                except (
+                    EnvironmentCreationFailed,
+                    services.PublishedProjectAccessFailed,
+                ) as e:
                     messages.error(request, str(e))
             else:
                 messages.error(
@@ -1274,8 +1289,18 @@ def validate_collaborator_project_access(request):
     collaborator_email = request.GET.get("collaborator_email")
     project_id = request.GET.get("project_id")
 
+    # A form pre-check: every answer is a 200 JSON verdict the page can show.
+    # Unexpected errors are logged with their traceback instead of becoming a
+    # 500, which the page can only report as a generic failure.
     try:
         services.check_collaborator_project_access(collaborator_email, project_id)
-        return JsonResponse({"valid": True})
     except services.PublishedProjectAccessFailed as e:
         return JsonResponse({"valid": False, "error": str(e)})
+    except Exception:
+        logger.exception(
+            "Collaborator access pre-check failed for project_id=%r", project_id
+        )
+        return JsonResponse(
+            {"valid": False, "error": COLLABORATOR_CHECK_FAILED_MESSAGE}
+        )
+    return JsonResponse({"valid": True})
