@@ -1,0 +1,21 @@
+{% comment %}
+  How to remove training data from a fitted R model. Shown only with a
+  refusal for an .rds file that keeps its training data.
+{% endcomment %}
+<div class="export-r-guidance mt-2">
+  <p class="mb-1">
+    Fitted R models commonly keep their training data, and such files are refused. The simplest fix is the
+    <code>butcher</code> package, which removes the parts of a fitted model that hold the data while keeping prediction:
+  </p>
+<pre class="mb-1"><code>fit &lt;- butcher::butcher(fit)
+saveRDS(fit, "model.rds")</code></pre>
+  <p class="mb-0">
+    Removing components by hand also works (<code>fit$model &lt;- NULL</code>, <code>fit$data &lt;- NULL</code>,
+    <code>fit$y &lt;- NULL</code>, <code>fit$residuals &lt;- NULL</code>, <code>fit$fitted.values &lt;- NULL</code>,
+    <code>fit$effects &lt;- NULL</code>, <code>fit$qr$qr &lt;- NULL</code>), but some uses of the model can then stop
+    working: after removing <code>$model</code> or <code>$qr</code>, <code>predict(fit, newdata, se.fit = TRUE)</code>
+    (standard errors need the QR decomposition), <code>update(fit)</code> (it refits from the stored data) and
+    <code>predict(fit)</code> without <code>newdata</code> (it works from the training data) can fail.
+    <code>predict(fit, newdata)</code> for point predictions keeps working.
+  </p>
+</div>

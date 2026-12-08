@@ -1,5 +1,6 @@
 from django.urls import path
 
+from environment import export_views
 from environment import views
 from environment import react_views
 
@@ -110,6 +111,41 @@ urlpatterns = [
         "sharing/generate_signed_url/<bucket_name>",
         views.generate_signed_url,
         name="generate_bucket_signed_url",
+    ),
+    path(
+        "sharing/exports/",
+        export_views.export_requests_list,
+        name="shared_bucket_export_requests",
+    ),
+    path(
+        "sharing/exports/<uuid:export_id>/link",
+        export_views.export_request_link,
+        name="shared_bucket_export_link",
+    ),
+    path(
+        "console/exports/",
+        export_views.export_review_queue,
+        name="export_review_queue",
+    ),
+    path(
+        "console/exports/<uuid:export_id>/",
+        export_views.export_review_detail,
+        name="export_review_detail",
+    ),
+    path(
+        "console/exports/<uuid:export_id>/release",
+        export_views.export_review_release,
+        name="export_review_release",
+    ),
+    path(
+        "console/exports/<uuid:export_id>/deny",
+        export_views.export_review_deny,
+        name="export_review_deny",
+    ),
+    path(
+        "console/exports/<uuid:export_id>/inspect",
+        export_views.export_review_inspect,
+        name="export_review_inspect",
     ),
     path(
         "sharing/export/<bucket_name>",

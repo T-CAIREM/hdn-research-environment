@@ -261,6 +261,8 @@ class RequestSharedBucketExportTestCase(TestCase):
             ("not_checkable", 422),
             ("quota_exceeded", 429),
             ("validation_failures_exceeded", 429),
+            ("too_many_pending", 429),
+            ("export_denied", 403),
             ("export_busy", 503),
             ("export_unavailable", 503),
         ):

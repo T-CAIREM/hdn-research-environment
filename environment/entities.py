@@ -1,3 +1,4 @@
+from datetime import datetime
 from dataclasses import dataclass
 from enum import Enum
 from typing import Iterable, List, Optional, Union
@@ -245,6 +246,53 @@ class ExportRefusal:
     export_id: Optional[str] = None
     retry_after_seconds: Optional[int] = None
     status: int = 400
+    # The check's reason for a refused file (closed list from the API).
+    reason: Optional[str] = None
+    # Extra help to show with the message, e.g. "r_training_data".
+    guidance: Optional[str] = None
+
+
+@dataclass
+class ExportHeld:
+    """An export request that passed the checks and waits for (or has had)
+    staff release; it carries no link."""
+
+    export_id: str
+    state: str  # "pending_release" or "released"
+    filename: str
+    size: Optional[int] = None
+    format: Optional[str] = None
+    hold_expires_at: Optional[datetime] = None
+
+
+@dataclass
+class ExportRequest:
+    """An export request record as the API reports it (requester view; the
+    staff fields are filled for the staff view)."""
+
+    export_id: str
+    state: str
+    filename: str = ""
+    bucket_name: str = ""
+    object_name: str = ""
+    size: Optional[int] = None
+    format: Optional[str] = None
+    requested_at: Optional[datetime] = None
+    hold_expires_at: Optional[datetime] = None
+    reviewed_at: Optional[datetime] = None
+    deny_reason: Optional[str] = None
+    error: Optional[str] = None
+    reason: Optional[str] = None
+    user_email: Optional[str] = None
+    workspace_project_number: Optional[str] = None
+    crc32c: Optional[str] = None
+    md5_hash: Optional[str] = None
+    object_generation: Optional[int] = None
+    check_summary: Optional[dict] = None
+    history: Optional[dict] = None
+    reviewed_by: Optional[str] = None
+    review_note: Optional[str] = None
+    actions: Optional[list] = None
 
 
 @dataclass

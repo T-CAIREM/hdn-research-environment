@@ -20,6 +20,7 @@ from django.test import TestCase
 from django.urls import reverse
 
 import environment.api
+import environment.export_requests as export_requests
 import environment.services
 import environment.urls
 from environment.models import (
@@ -54,6 +55,12 @@ INVITATION = "invitation"
 ADMIN = "admin console"
 # No target: the user's own lists and account, or the site's catalogue.
 NO_TARGET = "no target"
+# The signed-in user's own export requests; the API confirms each export id
+# against the acting user.
+EXPORT_REQUEST = "export request of the acting user"
+# Export review by staff: the console permission, and the API confirms the
+# acting staff member.
+STAFF = "export review by staff"
 
 ROUTES = {
     # Workspaces, sharing workspaces, workbenches and executions.
@@ -151,6 +158,14 @@ ROUTES = {
     # Emails of accounts that may use a dataset; changes nothing.
     "react_views.search_users_by_cloud_email": NO_TARGET,
     "react_views.get_workflows": NO_TARGET,
+    # Export requests and their review.
+    "shared_bucket_export_requests": EXPORT_REQUEST,
+    "shared_bucket_export_link": EXPORT_REQUEST,
+    "export_review_queue": STAFF,
+    "export_review_detail": STAFF,
+    "export_review_release": STAFF,
+    "export_review_deny": STAFF,
+    "export_review_inspect": STAFF,
 }
 
 # The answer to a target outside the user's own lists, where it is not 404.
@@ -183,6 +198,8 @@ FOREIGN_FIELDS = TARGET_FIELDS + (
     "user_id",
     "cloud_group_id",
     "user_email",
+    "staff_email",
+    "export_id",
     "owner_email",
     "sharer_email",
     "accessor_email",
@@ -193,6 +210,7 @@ FOREIGN = "foreign-"
 # The only service and API functions a route without a target may use: they
 # act on the signed-in user's own account and lists, or read the catalogue.
 NO_TARGET_SERVICES = {
+    "notify_decisions",
     "check_collaborator_project_access",
     "create_cloud_identity",
     "create_shared_workspace",
@@ -216,6 +234,23 @@ def patterns_in(category):
 
 def route_arguments(pattern):
     return list(getattr(pattern.pattern, "converters", {}).keys())
+
+
+# An export id that is not the signed-in user's (URL arguments take UUIDs).
+FOREIGN_EXPORT_ID = "0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f"
+
+
+def argument_values(pattern, value_for):
+    """URL arguments for the route: a UUID where the route takes one."""
+    converters = getattr(pattern.pattern, "converters", {})
+    return {
+        name: (
+            FOREIGN_EXPORT_ID
+            if type(converter).__name__ == "UUIDConverter"
+            else value_for(name)
+        )
+        for name, converter in converters.items()
+    }
 
 
 def view_source(pattern):
@@ -311,7 +346,7 @@ class RouteRegistryTestCase(ListsAndApiMixin, TestCase):
         self.assertTrue(answered, url)
 
     def foreign_request(self, pattern, extra=None):
-        arguments = {name: f"not-listed-{name}" for name in route_arguments(pattern)}
+        arguments = argument_values(pattern, lambda name: f"not-listed-{name}")
         if "current_billing_account_id" in arguments:
             arguments["current_billing_account_id"] = "none"
         for name in ("user_id", "cloud_group_id"):
@@ -516,7 +551,7 @@ class RouteRegistryTestCase(ListsAndApiMixin, TestCase):
         failures = []
         requests_sent = 0
         for pattern in environment.urls.urlpatterns:
-            arguments = {name: f"{FOREIGN}{name}" for name in route_arguments(pattern)}
+            arguments = argument_values(pattern, lambda name: f"{FOREIGN}{name}")
             path = reverse(pattern.name, kwargs=arguments)
             allowed = (
                 {f"{FOREIGN}bucket_name"}
@@ -555,7 +590,7 @@ class RouteRegistryTestCase(ListsAndApiMixin, TestCase):
         and however it passes them on."""
         service_names = {
             name
-            for module in (environment.services, environment.api)
+            for module in (environment.services, environment.api, export_requests)
             for name, function in vars(module).items()
             if callable(function)
             and getattr(function, "__module__", "") == module.__name__
@@ -566,4 +601,89 @@ class RouteRegistryTestCase(ListsAndApiMixin, TestCase):
             extra = used - NO_TARGET_SERVICES
             if extra:
                 failures.append(f"{pattern.name}: {sorted(extra)}")
+        self.assertEqual(failures, [])
+
+    def _calls_naming(self, field):
+        """(api name, value of field) for every API call that carries it."""
+        found = []
+        for name, mock in self.api_calls.items():
+            for call in mock.call_args_list:
+                if field in call.kwargs:
+                    found.append((name, call.kwargs[field]))
+        return found
+
+    def test_export_request_routes_name_only_the_acting_user(self):
+        """With other users' values in every field, the requester routes call
+        the API naming the signed-in user, who the API confirms the export id
+        against."""
+        self.client.raise_request_exception = False
+        failures = []
+        fields = {
+            field: f"{FOREIGN}{field}" for field in FOREIGN_FIELDS if field != "user_id"
+        }
+        for pattern in patterns_in(EXPORT_REQUEST):
+            url = reverse(pattern.name, kwargs=argument_values(pattern, str))
+            for method, _response in self.answered_methods(
+                url + "?" + urlencode(fields), fields, pattern=pattern
+            ):
+                named = self._calls_naming("user_email")
+                if not named:
+                    failures.append(f"{method} {pattern.name}: no API call")
+                for name, value in named:
+                    if value != self.own_email:
+                        failures.append(f"{method} {pattern.name} -> {name}: {value}")
+        self.assertEqual(failures, [])
+
+    def test_staff_routes_require_the_review_permission(self):
+        """Without the review permission every staff route is refused and
+        nothing reaches the API."""
+        failures = []
+        for pattern in patterns_in(STAFF):
+            url, body = self.foreign_request(pattern)
+            for method, response in self.answered_methods(
+                url, body, form=True, pattern=pattern
+            ):
+                if response.status_code != 403:
+                    failures.append(f"{method} {pattern.name}: {response.status_code}")
+                if self.called_api():
+                    failures.append(f"{method} {pattern.name}: {self.called_api()}")
+        self.assertEqual(failures, [])
+
+    def test_staff_routes_name_only_the_signed_in_reviewer(self):
+        """With the permission, and other people's values in every field,
+        every staff call names the signed-in reviewer's own identity."""
+        from django.contrib.auth.models import Permission
+
+        self.user.user_permissions.add(
+            Permission.objects.get(
+                content_type__app_label="environment",
+                codename="review_model_exports",
+            )
+        )
+        self.client.raise_request_exception = False
+        fields = {
+            field: f"{FOREIGN}{field}" for field in FOREIGN_FIELDS if field != "user_id"
+        }
+        fields.update({"deny_reason": "other", "note": "a note"})
+        failures = []
+        for pattern in patterns_in(STAFF):
+            url = reverse(pattern.name, kwargs=argument_values(pattern, str))
+            for method, _response in self.answered_methods(
+                url + "?" + urlencode(fields), fields, form=True, pattern=pattern
+            ):
+                named = self._calls_naming("staff_email")
+                if not named:
+                    failures.append(f"{method} {pattern.name}: no API call")
+                for name, value in named:
+                    if value != self.own_email:
+                        failures.append(f"{method} {pattern.name} -> {name}: {value}")
+                for name, mock in self.api_calls.items():
+                    for call in mock.call_args_list:
+                        carried = foreign_values(list(call.args)) + foreign_values(
+                            call.kwargs
+                        )
+                        if carried:
+                            failures.append(
+                                f"{method} {pattern.name} -> {name}: {carried}"
+                            )
         self.assertEqual(failures, [])

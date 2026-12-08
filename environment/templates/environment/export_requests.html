@@ -1,0 +1,79 @@
+{% extends 'base.html' %}
+
+{% load static %}
+
+{% block local_css %}
+<link rel="stylesheet" type="text/css" href="{% static 'environment/css/environment-base.css' %}">
+<link rel="stylesheet" type="text/css" href="{% static 'environment/css/management_views.css' %}">
+{% endblock %}
+
+{% block title %}Your download requests{% endblock %}
+
+{% block content %}
+<div class="container">
+  {% include "message_snippet.html" %}
+  <h3 class="mb-4 jumbotron">Your download requests</h3>
+  <p>
+    Model files you asked to download from shared buckets in the last 30 days. A file that passes the checks may wait
+    for a staff member to release it; you are told in your portal notifications when it is released or not released.
+  </p>
+  {% if error %}
+    <div class="alert alert-danger" role="alert">{{ error }}</div>
+  {% elif not requests %}
+    <p class="text-muted" id="no-export-requests">You have no download requests.</p>
+  {% else %}
+    <table class="table table-sm" id="export-requests">
+      <thead>
+        <tr>
+          <th>File</th>
+          <th>Bucket</th>
+          <th>Size</th>
+          <th>Requested</th>
+          <th>State</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for item in requests %}
+        <tr>
+          <td>{{ item.record.object_name|default:item.record.filename }}</td>
+          <td>{{ item.record.bucket_name }}</td>
+          <td>{{ item.size_text }}</td>
+          <td>{{ item.record.requested_at|date:"j M Y, H:i"|default:"" }}</td>
+          <td>
+            {{ item.state_label }}
+            {% if item.record.state == "pending_release" and item.record.hold_expires_at %}
+              <br><small class="text-muted">Expires {{ item.record.hold_expires_at|date:"j M Y" }} if not reviewed</small>
+            {% endif %}
+            {% if item.record.reviewed_at %}
+              <br><small class="text-muted">Reviewed {{ item.record.reviewed_at|date:"j M Y, H:i" }}</small>
+            {% endif %}
+            {% if item.deny_text %}
+              <br><small>Reason: {{ item.deny_text }}</small>
+            {% endif %}
+            {% if item.refusal_text %}
+              <br><small>{{ item.refusal_text }}</small>
+            {% endif %}
+            {% if item.guidance == "r_training_data" %}
+              <details>
+                <summary><small>How to remove the data from an R model</small></summary>
+                {% include "environment/_export_r_guidance.html" %}
+              </details>
+            {% endif %}
+          </td>
+          <td>
+            {% if item.record.state == "released" %}
+              <form method="post" action="{% url 'shared_bucket_export_link' export_id=item.record.export_id %}">
+                {% csrf_token %}
+                <button type="submit" class="btn btn-sm btn-primary">Get download link</button>
+              </form>
+            {% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  {% endif %}
+  <a href="{% url 'research_environments' %}" class="btn btn-secondary mt-2">Back to Environments</a>
+</div>
+{% endblock %}

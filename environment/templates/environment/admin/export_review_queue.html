@@ -1,0 +1,77 @@
+{% extends "console/base_console.html" %}
+
+{% block title %}Model export review{% endblock %}
+
+{% block content %}
+<div class="card mb-3">
+  <div class="card-header">Model export review</div>
+  <div class="card-body">
+    <form method="get" class="form-inline mb-3">
+      <label for="export-review-state" class="mr-2">Show</label>
+      <select id="export-review-state" name="state" class="form-control form-control-sm mr-2">
+        {% for value, label in states %}
+          <option value="{{ value }}"{% if value == state %} selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+      <button type="submit" class="btn btn-sm btn-secondary">Show</button>
+    </form>
+    {% if error %}
+      <div class="alert alert-danger" role="alert">{{ error }}</div>
+    {% elif not requests %}
+      <p class="text-muted" id="no-export-reviews">No requests in this state.</p>
+    {% else %}
+      <table class="table table-sm" id="export-review-queue">
+        <thead>
+          <tr>
+            <th>Requested</th>
+            <th>Requester</th>
+            <th>Workspace</th>
+            <th>File</th>
+            <th>Size</th>
+            <th>Format</th>
+            <th>Checks</th>
+            <th>Requester history</th>
+            <th>Expires</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+        {% for item in requests %}
+          <tr>
+            <td>{{ item.record.requested_at|date:"j M Y, H:i"|default:"" }}<br><small class="text-muted">{{ item.record.requested_at|timesince }} ago</small></td>
+            <td>{{ item.record.user_email }}</td>
+            <td>{{ item.record.workspace_project_number|default:"" }}</td>
+            <td>{{ item.record.bucket_name }}/{{ item.record.object_name }}</td>
+            <td>{{ item.size_text }}</td>
+            <td>{{ item.record.format|default:"" }}</td>
+            <td>
+              {% with summary=item.record.check_summary %}
+                {% if summary %}
+                  <small>
+                    text {{ summary.text_bytes }} / {{ summary.text_budget }} bytes<br>
+                    longest row run {{ summary.row_lines_max }}<br>
+                    payload {{ summary.payload_result }} ({{ summary.payload_windows }} windows)
+                  </small>
+                {% endif %}
+              {% endwith %}
+            </td>
+            <td>
+              {% with history=item.record.history %}
+                {% if history %}
+                  <small>
+                    released {{ history.released }}, allowed {{ history.allowed }}, pending {{ history.pending_release }},
+                    denied {{ history.denied }}, expired {{ history.expired }}, refused {{ history.refused }}
+                  </small>
+                {% endif %}
+              {% endwith %}
+            </td>
+            <td>{{ item.record.hold_expires_at|date:"j M Y"|default:"" }}</td>
+            <td><a class="btn btn-sm btn-primary" href="{% url 'export_review_detail' export_id=item.record.export_id %}">Review</a></td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

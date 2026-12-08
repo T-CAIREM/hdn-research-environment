@@ -13,6 +13,7 @@ from django.views.decorators.http import require_GET, require_http_methods
 from django.contrib.auth import get_user_model
 
 import environment.constants as constants
+import environment.export_requests as export_requests
 import environment.ownership as ownership
 import environment.services as services
 from environment.config import get_support_email
@@ -148,6 +149,8 @@ def research_environments(request):
     should_display_google_link = (
         CloudIdentity.objects.get(user=request.user).user_groups.count() > 0
     )
+    # Tells the user about download requests released or not released.
+    export_requests.notify_decisions(request.user)
 
     context = {
         "shared_workspaces": shared_workspaces,
@@ -648,6 +651,7 @@ def manage_shared_bucket(request, shared_workspace_name, shared_bucket_name):
         **services.export_help_context(),
     }
 
+    export_requests.notify_decisions(request.user)
     return render(request, "environment/manage_shared_bucket.html", context)
 
 
@@ -697,6 +701,7 @@ def manage_shared_bucket_files(request, shared_workspace_name, shared_bucket_nam
         **services.export_help_context(),
     }
 
+    export_requests.notify_decisions(request.user)
     return render(request, "environment/manage_shared_bucket_files.html", context)
 
 

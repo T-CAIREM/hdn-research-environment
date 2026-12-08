@@ -17,7 +17,8 @@
          data-upload-url="{% url 'generate_bucket_signed_url' bucket_name=shared_bucket_name %}"
          data-export-url="{% url 'export_shared_bucket_file' bucket_name=shared_bucket_name %}"
          data-create-directory-url="{% url 'create_shared_bucket_directory' bucket_name=shared_bucket_name %}"
-         data-delete-url="{% url 'delete_shared_bucket_content' bucket_name=shared_bucket_name %}"></div>
+         data-delete-url="{% url 'delete_shared_bucket_content' bucket_name=shared_bucket_name %}"
+         data-requests-url="{% url 'shared_bucket_export_requests' %}"></div>
     {% if can_write %}
       {% include "environment/bucket_files_form.html" %}
     {% else %}
@@ -27,6 +28,9 @@
     {% endif %}
     {% include "environment/_shared_bucket_download_help.html" %}
     <div id="export-message" class="alert alert-danger" role="alert" style="display: none;"></div>
+    <div id="export-guidance-r_training_data" class="alert alert-light" hidden>
+      {% include "environment/_export_r_guidance.html" %}
+    </div>
     <div id="files-panel" class="card">
       <div class="card-header">
       </div>
@@ -156,6 +160,7 @@
     const $button = $(button);
     const $message = $("#export-message");
     $message.hide().text("");
+    $("[id^=export-guidance-]").prop("hidden", true);
     $button.prop("disabled", true);
     const payload = {
       full_path: $button.attr("data-full-path"),
@@ -164,7 +169,20 @@
     };
     $.post(sharedBucketFilesConfig().exportUrl, payload, null, "json")
       .done(data => {
-        window.location.href = data.signed_url;
+        if (data.signed_url) {
+          window.location.href = data.signed_url;
+          return;
+        }
+        // Held for staff release, or already released: there is no link here.
+        const requestsLink = $("<a></a>")
+          .attr("href", sharedBucketFilesConfig().requestsUrl)
+          .text("Your download requests");
+        $message
+          .removeClass("alert-danger")
+          .addClass("alert-info")
+          .text((data.message || "The request was received.") + " ")
+          .append(requestsLink)
+          .show();
       })
       .fail(xhr => {
         const data = xhr.responseJSON || {};
@@ -180,6 +198,9 @@
           .toggleClass("alert-info", retry)
           .text(text)
           .show();
+        if (data.guidance === "r_training_data") {
+          $("#export-guidance-r_training_data").prop("hidden", false);
+        }
       })
       .always(() => {
         $button.prop("disabled", false);

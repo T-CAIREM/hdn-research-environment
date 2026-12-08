@@ -11,6 +11,7 @@
     </p>
     <p class="mb-1">
       Accepted formats: {{ export_formats }}. Up to {{ export_max_size }} per file.
+      <a href="{% url 'shared_bucket_export_requests' %}">Your download requests</a>
     </p>
     <details>
       <summary>What happens when I download, and why might a download be refused?</summary>
@@ -20,18 +21,9 @@
         <li>Downloading data (datasets, extracts or data derived from them) is not permitted, in any format. Downloads are reviewed.</li>
         <li>There is a limit on how much each person can download in a day. If you reach it, try again later.</li>
         <li>The download link is valid for a short time. If it expires, select <em>Download</em> again.</li>
+        <li>A file that passes the checks may wait for a staff member to release it before a download link is issued. You are told in your portal notifications when it is released or not released.</li>
         <li>If a download is refused, the message gives the reason and a reference you can quote to support.</li>
       </ul>
-    </details>
-    <details id="download-help-r-models">
-      <summary>R models</summary>
-      <p class="mb-1 mt-1">
-        Fitted R models commonly keep their training data and are then refused. Remove it before saving, for example:
-      </p>
-<pre class="mb-0"><code>fit$model &lt;- NULL; fit$data &lt;- NULL; fit$y &lt;- NULL
-fit$residuals &lt;- NULL; fit$fitted.values &lt;- NULL; fit$effects &lt;- NULL; fit$qr$qr &lt;- NULL
-saveRDS(fit, "model.rds")
-# or: fit &lt;- butcher::butcher(fit)</code></pre>
     </details>
   {% else %}
     <p class="mb-0">Downloading files from shared buckets is not available right now.</p>
