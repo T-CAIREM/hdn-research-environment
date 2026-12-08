@@ -1877,7 +1877,7 @@ EXPORT_REFUSAL_CODES = (
     "export_unavailable",
 )
 
-# Used for the help text only when the API cannot report its own settings.
+# Named in refusal messages only when the API cannot report its own settings.
 # The API's configuration is what decides; these mirror its defaults.
 DEFAULT_EXPORT_EXTENSIONS = (
     ".pt",
@@ -1914,8 +1914,9 @@ def format_byte_size(size: Optional[int]) -> str:
 
 
 def _fallback_export_settings() -> ExportSettings:
+    # Settings that cannot be read mean download is reported as unavailable.
     return ExportSettings(
-        enabled=True,
+        enabled=False,
         allowed_extensions=list(DEFAULT_EXPORT_EXTENSIONS),
         max_bytes=DEFAULT_EXPORT_MAX_BYTES,
     )
@@ -1938,10 +1939,11 @@ def _parse_export_settings(data) -> Optional[ExportSettings]:
 
 
 def get_export_settings() -> ExportSettings:
-    """The accepted formats and size cap, as the API is configured.
+    """Whether download is available, and its accepted formats and size cap,
+    as the API reports them.
 
-    Cached briefly. If the API cannot report them, the API's documented
-    defaults are shown instead; the API still decides every request.
+    Cached briefly. If the API cannot report them, download is shown as
+    unavailable (no Download buttons); the API still decides every request.
     """
     cached = cache.get(EXPORT_SETTINGS_CACHE_KEY)
     if cached is not None:

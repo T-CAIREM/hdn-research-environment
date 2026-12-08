@@ -176,21 +176,38 @@ class ExportSettingsTestCase(TestCase):
         mock_get.assert_called_once()
 
     @patch("environment.api.get_export_settings")
-    def test_falls_back_to_documented_defaults(self, mock_get):
+    def test_settings_that_cannot_be_read_report_download_unavailable(self, mock_get):
         for response in (
             api_response(404, {"error": "not found"}),
+            api_response(503, {"error": "export_unavailable"}),
             api_response(200, ["unexpected"]),
             api_response(200, ValueError("not json")),
         ):
             cache.delete(EXPORT_SETTINGS_CACHE_KEY)
             mock_get.return_value = response
             result = get_export_settings()
+            self.assertFalse(result.enabled)
             self.assertEqual(result.allowed_extensions, list(DEFAULT_EXPORT_EXTENSIONS))
             self.assertEqual(result.max_bytes, 5 * 1024**3)
 
     @patch("environment.api.get_export_settings", side_effect=ConnectionError())
-    def test_api_error_falls_back(self, _mock_get):
-        self.assertEqual(get_export_settings().max_bytes, 5 * 1024**3)
+    def test_api_error_reports_download_unavailable(self, _mock_get):
+        result = get_export_settings()
+        self.assertFalse(result.enabled)
+        self.assertEqual(result.max_bytes, 5 * 1024**3)
+
+    @patch("environment.api.get_export_settings")
+    def test_api_reporting_export_off(self, mock_get):
+        mock_get.return_value = api_response(
+            200,
+            {
+                "enabled": False,
+                "allowed_extensions": [".pt"],
+                "max_bytes": 1024,
+                "link_expiry_seconds": 900,
+            },
+        )
+        self.assertFalse(get_export_settings().enabled)
 
 
 class RequestSharedBucketExportTestCase(TestCase):
@@ -548,5 +565,37 @@ class FileManagerPageTestCase(TestCase):
             exportable=False, export_refusal="export_unavailable"
         )
         content = self.client.get(self.url).content.decode()
-        self.assertIn("not available yet", content)
+        self.assertIn("not available right now", content)
         self.assertNotIn("export-file-button", content)
+        self.assertNotIn("<th>Download</th>", content)
+
+    @patch("environment.api.get_export_settings", side_effect=ConnectionError())
+    @patch("environment.services.get_shared_bucket_content")
+    @patch("environment.services.get_shared_workspaces_list")
+    def test_no_download_buttons_when_settings_cannot_be_read(
+        self, mock_shared_workspaces, mock_content, _mock_settings
+    ):
+        cache.delete(EXPORT_SETTINGS_CACHE_KEY)
+        mock_shared_workspaces.return_value = make_shared_workspaces()
+        # The listing still marks the file exportable.
+        mock_content.return_value = listing()
+        content = self.client.get(self.url).content.decode()
+        self.assertIn("not available right now", content)
+        self.assertNotIn("export-file-button", content)
+        self.assertNotIn("Accepted formats", content)
+
+    @patch("environment.services.get_shared_bucket_content")
+    @patch("environment.services.get_shared_workspaces_list")
+    def test_help_text_describes_checks_records_and_policy(
+        self, mock_shared_workspaces, mock_content
+    ):
+        mock_shared_workspaces.return_value = make_shared_workspaces()
+        mock_content.return_value = listing()
+        content = self.client.get(self.url).content.decode()
+        self.assertIn("Accepted formats: .pt, .rds. Up to 5 GB per file.", content)
+        self.assertIn("Each file is checked before the download starts", content)
+        self.assertIn("keeps a copy of every downloaded file and records", content)
+        self.assertIn("Downloading data", content)
+        self.assertIn("is not permitted", content)
+        self.assertIn("Downloads are reviewed.", content)
+        self.assertNotIn("cannot be downloaded this way", content)

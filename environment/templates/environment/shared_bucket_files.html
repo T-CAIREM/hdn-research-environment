@@ -34,14 +34,14 @@
         <col class="files-panel-name"></col>
         <col class="files-panel-size"></col>
         <col class="files-panel-date"></col>
-        <col class="files-panel-download"></col>
+        {% if export_enabled %}<col class="files-panel-download"></col>{% endif %}
         {% if can_write %}<col class="files-panel-checkbox"></col>{% endif %}
         <thead>
           <tr>
             <th>Name</th>
             <th>Size</th>
             <th>Modified</th>
-            <th>Download</th>
+            {% if export_enabled %}<th>Download</th>{% endif %}
             {% if can_write %}<th></th>{% endif %}
           </tr>
         </thead>
@@ -51,7 +51,7 @@
             <td><a href="#files-panel" data-path="{{ parent_dir }}" onclick="return navigateSharedBucketDir(this.dataset.path)">Parent Directory</a></td>
             <td></td>
             <td></td>
-            <td></td>
+            {% if export_enabled %}<td></td>{% endif %}
             {% if can_write %}<td></td>{% endif %}
           </tr>
         {% endif %}
@@ -61,7 +61,7 @@
               <td><a href="#files-panel" data-path="{{ content.full_path }}" onclick="return navigateSharedBucketDir(this.dataset.path)">{{ content.name }}</a></td>
               <td></td>
               <td></td>
-              <td></td>
+              {% if export_enabled %}<td></td>{% endif %}
               {% if can_write %}<td><input type="checkbox" name="items" value="{{ content.full_path }}" onchange="countSelected(this)"></td>{% endif %}
             </tr>
           {% else %}
@@ -69,6 +69,7 @@
               <td>{{ content.name }}</td>
               <td>{{ content.size }}</td>
               <td>{{ content.modification_time }}</td>
+              {% if export_enabled %}
               <td>
                 {% if content.exportable %}
                   <button type="button" class="btn btn-sm btn-outline-primary export-file-button" data-full-path="{{ content.full_path }}" data-generation="{{ content.generation|default_if_none:'' }}" onclick="return exportSharedBucketFile(this)">
@@ -84,6 +85,7 @@
                   <span class="text-muted small">Not available</span>
                 {% endif %}
               </td>
+              {% endif %}
               {% if can_write %}<td><input type="checkbox" name="items" value="{{ content.full_path }}" onchange="countSelected(this)"></td>{% endif %}
             </tr>
           {% endif %}
