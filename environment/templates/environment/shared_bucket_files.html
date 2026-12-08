@@ -124,6 +124,11 @@
                 };
             },
             accept: (file, done) => {
+                // An empty file is refused here; the portal refuses it too.
+                if (file.size === 0) {
+                    done("Empty files cannot be uploaded.");
+                    return;
+                }
                 const config = sharedBucketFilesConfig();
                 const payload = {size: file.size, filename: config.currentDir + file.upload.filename, csrfmiddlewaretoken: csrfToken()};
 
@@ -131,8 +136,9 @@
                 .done(data => {
                   file.dynamicUploadUrl = data.signed_url;
                   done();
-                }).fail(data => {
-                  done(data.responseJSON.detail);
+                }).fail(xhr => {
+                  const answer = xhr.responseJSON || {};
+                  done(answer.detail || answer.error || "The upload could not be started. Please try again.");
                 });
             }
         };

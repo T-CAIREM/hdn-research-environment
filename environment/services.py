@@ -1570,6 +1570,25 @@ def get_running_workflows(user: User):
     return Workflow.objects.filter(user=user, in_progress=True)
 
 
+EMPTY_FILE_MESSAGE = "Empty files cannot be uploaded."
+
+
+def upload_link_refusal(error) -> Tuple[str, int]:
+    """Message and HTTP status for an upload link the API did not issue.
+
+    The API's own message (a schema error, for example) is not meant for
+    users; the status says enough.
+    """
+    status = getattr(error, "api_status", None)
+    if status == 403:
+        return "You do not have permission to upload to this bucket.", 403
+    if status == 404:
+        return "This bucket was not found.", 404
+    if isinstance(status, int) and 400 <= status < 500:
+        return "The upload was not accepted. Check the file and try again.", 400
+    return "Uploading is not available right now. Please try again later.", 503
+
+
 @handle_api_error(
     "Signed URL Generation",
     GenerateSignedUrlFailed,

@@ -3,6 +3,7 @@ from collections import namedtuple
 
 from environment.entities import WorkspaceStatus, WorkflowStatus
 from environment.exceptions import (
+    GenerateSignedUrlFailed,
     ChangeEnvironmentInstanceTypeFailed,
     GetAvailableEnvironmentsFailed,
     GetBillingAccountsListFailed,
@@ -668,15 +669,27 @@ def confirm_billing_account_sharing(request):
 @cloud_identity_required
 @session_user_only
 def generate_signed_url(request, bucket_name):
-    data = json.loads(request.body)
-    user = request.user
+    try:
+        data = json.loads(request.body)
+        size = int(data.get("size"))
+    except (AttributeError, TypeError, ValueError):
+        return JsonResponse({"error": "Invalid file size."}, status=400)
+    filename = data.get("filename")
+    if not isinstance(filename, str) or not filename:
+        return JsonResponse({"error": "Missing file name."}, status=400)
+    if size <= 0:
+        return JsonResponse({"error": services.EMPTY_FILE_MESSAGE}, status=400)
 
-    signed_url = services.generate_signed_url(
-        bucket_name=bucket_name,
-        size=int(data.get("size")),
-        filename=data.get("filename"),
-        user=user,
-    )
+    try:
+        signed_url = services.generate_signed_url(
+            bucket_name=bucket_name,
+            size=size,
+            filename=filename,
+            user=request.user,
+        )
+    except GenerateSignedUrlFailed as error:
+        message, status = services.upload_link_refusal(error)
+        return JsonResponse({"error": message}, status=status)
 
     return JsonResponse({"signed_url": signed_url})
 

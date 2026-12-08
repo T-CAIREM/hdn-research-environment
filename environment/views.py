@@ -28,6 +28,7 @@ from environment.decorators import (
 )
 from environment.entities import WorkflowStatus, WorkspaceStatus, Region, WorkflowType
 from environment.exceptions import (
+    GenerateSignedUrlFailed,
     CreateCloudGroupFailed,
     CreateSharedBucketFailed,
     ChangeEnvironmentInstanceTypeFailed,
@@ -1063,13 +1064,19 @@ def generate_signed_url(request, bucket_name):
         return JsonResponse({"error": "Invalid file size."}, status=400)
     if not filename:
         return JsonResponse({"error": "Missing file name."}, status=400)
+    if size <= 0:
+        return JsonResponse({"error": services.EMPTY_FILE_MESSAGE}, status=400)
 
-    signed_url = services.generate_signed_url(
-        bucket_name=bucket_name,
-        size=size,
-        filename=filename,
-        user=request.user,
-    )
+    try:
+        signed_url = services.generate_signed_url(
+            bucket_name=bucket_name,
+            size=size,
+            filename=filename,
+            user=request.user,
+        )
+    except GenerateSignedUrlFailed as error:
+        message, status = services.upload_link_refusal(error)
+        return JsonResponse({"error": message}, status=status)
 
     return JsonResponse({"signed_url": signed_url})
 
