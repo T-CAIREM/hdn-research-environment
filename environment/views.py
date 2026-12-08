@@ -358,6 +358,10 @@ def create_research_environment(request, workspace_id):
                     project = services.resolve_selectable_project(
                         form.cleaned_data["project_id"]
                     )
+                    services.check_collaborators_project_access(
+                        form.cleaned_data.get("users_list", []),
+                        form.cleaned_data["project_id"],
+                    )
                     services.create_research_environment(
                         user=request.user,
                         project=project,
@@ -377,7 +381,10 @@ def create_research_environment(request, workspace_id):
                         "Workbench creation has been started - it takes between 3 and 10 minutes based on the selected configuration.",
                     )
                     return redirect("research_environments")
-                except EnvironmentCreationFailed as e:
+                except (
+                    EnvironmentCreationFailed,
+                    services.PublishedProjectAccessFailed,
+                ) as e:
                     messages.error(request, str(e))
             else:
                 messages.error(
@@ -501,7 +508,12 @@ def manage_billing_account(request, billing_account_id):
                 )
                 return redirect(request.path)
         elif form_action == "revoke_access":
-            services.revoke_billing_account_access(request.POST["share_id"])
+            share_id = request.POST.get("share_id")
+            if not services.is_owned_billing_account_share(
+                owner, billing_account_id, share_id
+            ):
+                raise Http404()
+            services.revoke_billing_account_access(share_id)
             return redirect(request.path)
 
     billing_account_shares = services.get_owned_shares_of_billing_account(
@@ -587,7 +599,10 @@ def manage_shared_bucket(request, shared_workspace_name, shared_bucket_name):
                 )
                 return redirect(request.path)
         elif form_action == "revoke_access":
-            services.revoke_shared_bucket_access(request.POST["share_id"])
+            share_id = request.POST.get("share_id")
+            if not services.is_owned_bucket_share(owner, shared_bucket_name, share_id):
+                raise Http404()
+            services.revoke_shared_bucket_access(share_id)
             return redirect(request.path)
 
     bucket_shares = services.get_owned_shares_of_bucket(
@@ -778,7 +793,12 @@ def manage_collaborative_environment(
     service_account_name,
     project_id,
 ):
-    if not services.is_environment_owner(request.user, workbench_owner_username):
+    # Ownership comes from the user's own workspace list, never from the
+    # owner name or dataset in the URL.
+    workbench = services.get_owned_workbench(
+        request.user, workspace_project_id, service_account_name
+    )
+    if workbench is None:
         messages.error(
             request,
             f"Failed to access {environment_name} management panel",
@@ -792,8 +812,12 @@ def manage_collaborative_environment(
             collaborator_email = request.POST.get("collaborator_email")
             if collaborator_email:
                 try:
+                    if workbench.project is None:
+                        raise services.PublishedProjectAccessFailed(
+                            "Collaborators cannot be added to this workbench."
+                        )
                     services.check_collaborator_project_access(
-                        collaborator_email, project_id
+                        collaborator_email, str(workbench.project.id)
                     )
                     services.add_workbench_collaborator(
                         workspace_project_id=workspace_project_id,
@@ -817,6 +841,10 @@ def manage_collaborative_environment(
         elif action == "mark_notification_viewed":
             notification_id = request.POST.get("notification_id")
             if notification_id:
+                if not services.is_workbench_notification(
+                    workspace_project_id, service_account_name, notification_id
+                ):
+                    raise Http404()
                 success = services.mark_notification_as_viewed(notification_id)
                 if request.headers.get("X-Requested-With") == "XMLHttpRequest":
                     return JsonResponse({"success": success})
@@ -883,7 +911,11 @@ def delete_shared_workspace(request):
 @cloud_identity_required
 def delete_shared_bucket(request):
     data = json.loads(request.body)
-    services.delete_shared_bucket(bucket_name=data["bucket_name"])
+    bucket_name = data.get("bucket_name")
+    shared_workspaces_list = services.get_shared_workspaces_list(request.user)
+    if not services.is_shared_bucket_owner(shared_workspaces_list, bucket_name):
+        raise Http404()
+    services.delete_shared_bucket(bucket_name=bucket_name)
     return JsonResponse({})
 
 
@@ -1190,6 +1222,11 @@ def get_datasets_monitoring_data(request):
 def update_workspace_billing_account(
     request, workspace_project_id, current_billing_account_id
 ):
+    if not services.is_workspace_owner(request.user, workspace_project_id):
+        # Raised errors are rendered by try_except_context_decorator; redirect
+        # with a message instead so the refusal is explicit.
+        messages.error(request, "Only the workspace owner can change its billing.")
+        return redirect("research_environments")
     billing_accounts_list = services.get_billing_accounts_list(request.user)
 
     if request.method == "POST":

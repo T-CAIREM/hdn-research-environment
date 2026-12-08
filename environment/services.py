@@ -214,8 +214,111 @@ def is_shared_bucket_admin(
     )
 
 
-def is_environment_owner(user: User, workbench_owner_username: str) -> bool:
-    return workbench_owner_username == user.username
+def has_shared_bucket_access(
+    shared_workspaces_list: Iterable[SharedWorkspace], shared_bucket_name: str
+) -> bool:
+    """Whether the bucket is listed for the user at all: owner or any sharee.
+
+    The API lists a shared bucket for a user only when the user holds a role on
+    it, so presence in the list is the server-side record of access.
+    """
+    return any(
+        bucket.name == shared_bucket_name
+        for workspace in shared_workspaces_list
+        for bucket in workspace.buckets
+    )
+
+
+def is_owned_bucket_share(owner: User, shared_bucket_name: str, share_id) -> bool:
+    """Whether the share invite belongs to this owner and this bucket."""
+    try:
+        share_pk = int(share_id)
+    except (TypeError, ValueError):
+        return False
+    return (
+        get_owned_shares_of_bucket(owner=owner, shared_bucket_name=shared_bucket_name)
+        .filter(pk=share_pk)
+        .exists()
+    )
+
+
+def is_owned_billing_account_share(
+    owner: User, billing_account_id: str, share_id
+) -> bool:
+    """Whether the share invite belongs to this owner and this billing account."""
+    try:
+        share_pk = int(share_id)
+    except (TypeError, ValueError):
+        return False
+    return (
+        get_owned_shares_of_billing_account(
+            owner=owner, billing_account_id=billing_account_id
+        )
+        .filter(pk=share_pk)
+        .exists()
+    )
+
+
+def get_owned_workbench(
+    user: User, workspace_project_id: str, service_account_name: str
+) -> Optional[ResearchEnvironment]:
+    """The user's own workbench with this service account, or None.
+
+    Ownership is read from the user's workspace list as the API reports it
+    (a workspace the user owns, holding a workbench with this service account),
+    never from a name the caller supplies.
+    """
+    if not workspace_project_id or not service_account_name:
+        return None
+    try:
+        workspaces = get_workspaces_list(user)
+    except GetAvailableEnvironmentsFailed:
+        # Fail closed: without the list, ownership cannot be shown.
+        logger.exception("Workbench ownership check could not list workspaces")
+        return None
+    for workspace in workspaces:
+        if (
+            getattr(workspace, "gcp_project_id", None) != workspace_project_id
+            or getattr(workspace, "is_owner", False) is not True
+        ):
+            continue
+        for workbench in getattr(workspace, "workbenches", None) or []:
+            if (
+                isinstance(workbench, ResearchEnvironment)
+                and workbench.service_account_name == service_account_name
+            ):
+                return workbench
+    return None
+
+
+def is_workspace_owner(user: User, workspace_project_id: str) -> bool:
+    """Whether the user owns the workspace, per the API's workspace list."""
+    if not workspace_project_id:
+        return False
+    try:
+        workspaces = get_workspaces_list(user)
+    except GetAvailableEnvironmentsFailed:
+        logger.exception("Workspace ownership check could not list workspaces")
+        return False
+    return any(
+        getattr(workspace, "gcp_project_id", None) == workspace_project_id
+        and getattr(workspace, "is_owner", False) is True
+        for workspace in workspaces
+    )
+
+
+def is_workbench_notification(
+    workspace_project_id: str, service_account_name: str, notification_id
+) -> bool:
+    """Whether the notification belongs to this workbench."""
+    return any(
+        str(notification.get("id")) == str(notification_id)
+        for notification in get_workbench_notifications(
+            workspace_project_id=workspace_project_id,
+            service_account_name=service_account_name,
+        )
+        if isinstance(notification, dict)
+    )
 
 
 def get_owned_shares_of_billing_account(owner: User, billing_account_id: str):
@@ -653,6 +756,21 @@ def check_collaborator_project_access(collaborator_email: str, project_id: str) 
             f"User '{collaborator_email}' cannoft be added as a collaborator because the user does not have access to the chosen project."
         )
     return True
+
+
+def check_collaborators_project_access(collaborators, project_id: str) -> None:
+    """Apply the add-collaborator access rule to every collaborator named at creation.
+
+    Raises PublishedProjectAccessFailed for the first collaborator the rule refuses.
+    """
+    if not collaborators:
+        return
+    if not isinstance(collaborators, list) or not all(
+        isinstance(email, str) for email in collaborators
+    ):
+        raise PublishedProjectAccessFailed("Invalid collaborator list.")
+    for collaborator_email in collaborators:
+        check_collaborator_project_access(collaborator_email, project_id)
 
 
 def _get_projects_for_environments(
