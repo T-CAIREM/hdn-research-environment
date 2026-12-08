@@ -4,6 +4,7 @@ import uuid
 from collections import defaultdict
 from typing import Any, Dict, Iterable, Optional, Tuple
 
+import requests
 from django.apps import apps
 from django.contrib.sites.shortcuts import get_current_site
 from django.db import transaction
@@ -83,6 +84,7 @@ from environment.exceptions import (
     StartEnvironmentFailed,
     StopEnvironmentFailed,
     UpdateWorkspaceBillingAccountFailed,
+    WorkbenchCollaborationUnavailable,
 )
 from environment.models import (
     BillingAccountSharingInvite,
@@ -437,40 +439,85 @@ def revoke_billing_account_access(billing_account_sharing_invite_id: int):
     finishes first and its access is then revoked here.
     """
     with transaction.atomic():
-        billing_account_sharing_invite = (
+        invite = (
             BillingAccountSharingInvite.objects.select_for_update(of=("self",))
             .select_related("owner__cloud_identity", "user__cloud_identity")
             .get(pk=billing_account_sharing_invite_id)
         )
-        billing_account_sharing_invite.is_revoked = True
-        billing_account_sharing_invite.save()
+        if invite.is_consumed:
+            _revoke_granted_access(
+                invite,
+                lambda owner_email, user_email: api.revoke_billing_account_access(
+                    owner_email=owner_email,
+                    user_email=user_email,
+                    billing_account_id=invite.billing_account_id,
+                ),
+                BillingAccessRevokationFailed,
+            )
+        invite.is_revoked = True
+        invite.save()
 
-        if billing_account_sharing_invite.is_consumed:
-            _revoke_consumed_billing_account_access(billing_account_sharing_invite)
 
-
-@handle_api_error(
-    "Billing Account Access Revocation",
-    BillingAccessRevokationFailed,
-    lambda billing_account_sharing_invite: {
-        "owner_email": billing_account_sharing_invite.owner.cloud_identity.email,
-        "user_email": billing_account_sharing_invite.user.cloud_identity.email,
-        "billing_account_id": billing_account_sharing_invite.billing_account_id,
-    },
+REVOCATION_RETRY_MESSAGE = (
+    "Access could not be revoked right now. Please try again later."
 )
-def _revoke_consumed_billing_account_access(
-    billing_account_sharing_invite: BillingAccountSharingInvite,
-):
-    owner_email = billing_account_sharing_invite.owner.cloud_identity.email
-    user_email = billing_account_sharing_invite.user.cloud_identity.email
-    billing_account_id = billing_account_sharing_invite.billing_account_id
 
-    response = api.revoke_billing_account_access(
-        owner_email=owner_email,
-        user_email=user_email,
-        billing_account_id=billing_account_id,
+
+def _revoke_granted_access(invite, call_api, exception_class) -> None:
+    """Remove the access a consumed invite granted, before it is marked
+    revoked.
+
+    Returns when the API removed the access, or when its target no longer
+    exists: the API answers 404 or 410 (not_found), or the owner or the
+    invitee no longer has a cloud identity. Those cases are logged and the
+    invite is then marked revoked, so it does not stay listed as active with
+    nothing left to revoke. Raises exception_class, which leaves the invite
+    active, for an answer worth retrying (a failed request, 429, 5xx) and for
+    any other refusal.
+    """
+    try:
+        owner_email = invite.owner.cloud_identity.email
+        user_email = invite.user.cloud_identity.email
+    except (CloudIdentity.DoesNotExist, AttributeError):
+        logger.warning(
+            "Share %s marked revoked without an API call: an identity is gone",
+            invite.pk,
+        )
+        return
+    try:
+        response = call_api(owner_email, user_email)
+    except requests.exceptions.RequestException as error:
+        logger.warning("Revocation of share %s failed; retryable", invite.pk)
+        raise exception_class(REVOCATION_RETRY_MESSAGE, status_code=503) from error
+    if response.ok:
+        return
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+    data = data if isinstance(data, dict) else {}
+    code = data.get("error")
+    if response.status_code in (404, 410) or code == "not_found":
+        logger.warning(
+            "Share %s marked revoked: the API reports its target gone "
+            "(status=%s code=%s)",
+            invite.pk,
+            response.status_code,
+            code,
+        )
+        return
+    logger.warning(
+        "Revocation of share %s refused: status=%s code=%s",
+        invite.pk,
+        response.status_code,
+        code,
     )
-    return response
+    if response.status_code == 429 or response.status_code >= 500:
+        raise exception_class(REVOCATION_RETRY_MESSAGE, status_code=503)
+    message = data.get("message")
+    if not isinstance(message, str) or not message:
+        message = "Access could not be revoked."
+    raise exception_class(message, status_code=response.status_code)
 
 
 def invite_user_to_shared_bucket(
@@ -1407,32 +1454,27 @@ def share_bucket(
 
 
 def revoke_shared_bucket_access(bucket_sharing_invite_id: str):
-    bucket_sharing_invite = BucketSharingInvite.objects.select_related(
-        "owner__cloud_identity", "user__cloud_identity"
-    ).get(pk=bucket_sharing_invite_id)
-    bucket_sharing_invite.is_revoked = True
-    bucket_sharing_invite.save()
-
-    if bucket_sharing_invite.is_consumed:
-        _revoke_consumed_shared_bucket_access(bucket_sharing_invite)
-
-
-@handle_api_error(
-    "Bucket Access Revocation",
-    BucketAccessRevokationFailed,
-    lambda bucket_sharing_invite: {
-        "owner_email": bucket_sharing_invite.owner.cloud_identity.email,
-        "user_email": bucket_sharing_invite.user.cloud_identity.email,
-        "bucket_name": bucket_sharing_invite.shared_bucket_name,
-    },
-)
-def _revoke_consumed_shared_bucket_access(bucket_sharing_invite: BucketSharingInvite):
-    response = api.revoke_shared_bucket_access(
-        owner_email=bucket_sharing_invite.owner.cloud_identity.email,
-        user_email=bucket_sharing_invite.user.cloud_identity.email,
-        bucket_name=bucket_sharing_invite.shared_bucket_name,
-    )
-    return response
+    """Revoke the invite, and the bucket access it granted if it was
+    consumed. The access is removed first (see _revoke_granted_access); the
+    row is locked meanwhile."""
+    with transaction.atomic():
+        invite = (
+            BucketSharingInvite.objects.select_for_update(of=("self",))
+            .select_related("owner__cloud_identity", "user__cloud_identity")
+            .get(pk=bucket_sharing_invite_id)
+        )
+        if invite.is_consumed:
+            _revoke_granted_access(
+                invite,
+                lambda owner_email, user_email: api.revoke_shared_bucket_access(
+                    owner_email=owner_email,
+                    user_email=user_email,
+                    bucket_name=invite.shared_bucket_name,
+                ),
+                BucketAccessRevokationFailed,
+            )
+        invite.is_revoked = True
+        invite.save()
 
 
 def get_owned_shares_of_bucket(owner: User, shared_bucket_name: str):
@@ -1703,26 +1745,35 @@ def update_workspace_billing_account(
 def get_workbench_collaborators(
     workspace_project_id: str, service_account_name: str
 ) -> list:
-    response = api.get_workbench_collaborators(
-        workspace_project_id=workspace_project_id,
-        service_account_name=service_account_name,
+    """The workbench's collaborators. Raises WorkbenchCollaborationUnavailable
+    when the API does not answer with the list."""
+    return _read_collaboration(
+        lambda: api.get_workbench_collaborators(
+            workspace_project_id=workspace_project_id,
+            service_account_name=service_account_name,
+        ),
+        "collaborators",
+        "The collaborators of this workbench could not be loaded. Please try again.",
     )
 
-    if not response.ok:
-        try:
-            error_message = response.json().get(
-                "error", "Failed to fetch collaborators"
-            )
-        except (ValueError, TypeError):
-            error_message = "Failed to fetch collaborators - Invalid response format"
-        logger.error(
-            f"Failed to get workbench collaborators: {error_message}",
-            extra={"traceback": traceback.format_exc()},
-        )
-        return []
 
-    collaborators_data = response.json()
-    return collaborators_data.get("collaborators", [])
+def _read_collaboration(call_api, key: str, message: str) -> list:
+    """The list under `key` in the API's answer, or
+    WorkbenchCollaborationUnavailable(message) when the request fails, the
+    answer is an error, or it holds no such list."""
+    try:
+        response = call_api()
+        data = response.json() if response.ok else None
+    except (requests.exceptions.RequestException, ValueError) as error:
+        logger.warning("Reading workbench %s failed", key, exc_info=True)
+        raise WorkbenchCollaborationUnavailable(message) from error
+    items = data.get(key) if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        logger.warning(
+            "Reading workbench %s failed: status=%s", key, response.status_code
+        )
+        raise WorkbenchCollaborationUnavailable(message)
+    return items
 
 
 @handle_api_error(
@@ -1768,26 +1819,16 @@ def remove_workbench_collaborator(
 def get_workbench_notifications(
     workspace_project_id: str, service_account_name: str
 ) -> list:
-    response = api.get_workbench_notifications(
-        workspace_project_id=workspace_project_id,
-        service_account_name=service_account_name,
+    """The workbench's notifications. Raises WorkbenchCollaborationUnavailable
+    when the API does not answer with the list."""
+    return _read_collaboration(
+        lambda: api.get_workbench_notifications(
+            workspace_project_id=workspace_project_id,
+            service_account_name=service_account_name,
+        ),
+        "notifications",
+        "The notifications of this workbench could not be loaded. Please try again.",
     )
-
-    if not response.ok:
-        try:
-            error_message = response.json().get(
-                "error", "Failed to fetch notifications"
-            )
-        except (ValueError, TypeError):
-            error_message = "Failed to fetch notifications - Invalid response format"
-        logger.error(
-            f"Failed to get workbench notifications: {error_message}",
-            extra={"traceback": traceback.format_exc()},
-        )
-        return []
-
-    notifications_data = response.json()
-    return notifications_data.get("notifications", [])
 
 
 def mark_notification_as_viewed(notification_id: int) -> bool:

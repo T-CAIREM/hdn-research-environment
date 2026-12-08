@@ -8,6 +8,8 @@ from environment.exceptions import (
     GetBillingAccountsListFailed,
     InvitationNotAvailable,
     InvitedUserIsAccountOwner,
+    WorkbenchCollaborationUnavailable,
+    AccessRevocationFailed,
 )
 from environment.models import VMInstance, GPUAccelerator, BucketSharingInvite
 import json
@@ -522,7 +524,10 @@ def revoke_shared_bucket_access(request, shared_bucket_name):
         user, shared_bucket_name, data.get("share_id")
     ):
         raise Http404()
-    services.revoke_shared_bucket_access(data["share_id"])
+    try:
+        services.revoke_shared_bucket_access(data["share_id"])
+    except AccessRevocationFailed as error:
+        return JsonResponse({"error": str(error)}, status=error.status_code)
 
     return HttpResponse(status=200)
 
@@ -630,7 +635,10 @@ def revoke_billing_account_access(request, billing_account_id):
         user, billing_account_id, data.get("share_id")
     ):
         raise Http404()
-    services.revoke_billing_account_access(data["share_id"])
+    try:
+        services.revoke_billing_account_access(data["share_id"])
+    except AccessRevocationFailed as error:
+        return JsonResponse({"error": str(error)}, status=error.status_code)
 
     return HttpResponse(status=200)
 
@@ -811,15 +819,17 @@ def get_collaborative_environment(
         request, workspace_project_id, service_account_name=service_account_name
     )
 
-    collaborators = services.get_workbench_collaborators(
-        workspace_project_id=workbench.workspace_name,
-        service_account_name=workbench.service_account_name,
-    )
-
-    notifications = services.get_workbench_notifications(
-        workspace_project_id=workbench.workspace_name,
-        service_account_name=workbench.service_account_name,
-    )
+    try:
+        collaborators = services.get_workbench_collaborators(
+            workspace_project_id=workbench.workspace_name,
+            service_account_name=workbench.service_account_name,
+        )
+        notifications = services.get_workbench_notifications(
+            workspace_project_id=workbench.workspace_name,
+            service_account_name=workbench.service_account_name,
+        )
+    except WorkbenchCollaborationUnavailable as error:
+        return JsonResponse({"error": str(error)}, status=503)
 
     return JsonResponse(
         {
@@ -907,9 +917,15 @@ def mark_notification_viewed(request):
     notification_id = data.get("notification_id")
     if not notification_id:
         return HttpResponse("Missing notification ID", status=400)
-    if not services.is_workbench_notification(
-        workbench.workspace_name, workbench.service_account_name, notification_id
-    ):
+    try:
+        is_own = services.is_workbench_notification(
+            workbench.workspace_name,
+            workbench.service_account_name,
+            notification_id,
+        )
+    except WorkbenchCollaborationUnavailable as error:
+        return JsonResponse({"error": str(error)}, status=503)
+    if not is_own:
         raise ownership.TargetNotFound()
 
     success = services.mark_notification_as_viewed(notification_id)
