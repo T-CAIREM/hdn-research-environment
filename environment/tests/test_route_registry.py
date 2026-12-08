@@ -9,14 +9,18 @@ Each class is then exercised with a target that is not the signed-in user's.
 
 import inspect
 import json
+import types
 from unittest import skipIf
 from unittest.mock import patch
+from urllib.parse import urlencode
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.test import TestCase
 from django.urls import reverse
 
+import environment.api
+import environment.services
 import environment.urls
 from environment.models import (
     BillingAccountSharingInvite,
@@ -161,7 +165,45 @@ EXPECTED_STATUS = {
 # API calls that carry no user and return no user data.
 USERLESS_API_CALLS = {"get_export_settings"}
 
-METHODS = ("GET", "POST", "PATCH", "DELETE")
+ALL_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+
+# Every request field or URL argument that names a target or an acting user.
+# The sweep sends each with another user's value.
+FOREIGN_FIELDS = TARGET_FIELDS + (
+    "workbench_resource_id",
+    "workspace_name",
+    "project_id",
+    "bucket_name",
+    "shared_bucket_name",
+    "billing_account_id",
+    "current_billing_account_id",
+    "share_id",
+    "token",
+    "notification_id",
+    "user_id",
+    "cloud_group_id",
+    "user_email",
+    "owner_email",
+    "sharer_email",
+    "accessor_email",
+    "email",
+)
+FOREIGN = "foreign-"
+
+# The only service and API functions a route without a target may use: they
+# act on the signed-in user's own account and lists, or read the catalogue.
+NO_TARGET_SERVICES = {
+    "check_collaborator_project_access",
+    "create_cloud_identity",
+    "create_shared_workspace",
+    "create_workspace",
+    "exceeded_quotas",
+    "get_available_projects",
+    "get_billing_accounts_list",
+    "get_running_workflows",
+    "get_shared_workspaces_list",
+    "get_workspaces_list",
+}
 
 
 def patterns_in(category):
@@ -180,6 +222,57 @@ def view_source(pattern):
     return inspect.getsource(inspect.unwrap(pattern.callback))
 
 
+def declared_methods(callback):
+    """The methods a view declares through require_http_methods (or its
+    shortcuts), read from the decorator; None when it declares none."""
+    function, seen = callback, set()
+    while function is not None and id(function) not in seen:
+        seen.add(id(function))
+        for cell in getattr(function, "__closure__", None) or ():
+            try:
+                value = cell.cell_contents
+            except ValueError:
+                continue
+            if (
+                isinstance(value, (list, tuple, set, frozenset))
+                and value
+                and all(isinstance(item, str) and item in ALL_METHODS for item in value)
+            ):
+                return tuple(value)
+        function = getattr(function, "__wrapped__", None)
+    return None
+
+
+def methods_for(pattern):
+    return declared_methods(pattern.callback) or ALL_METHODS
+
+
+def referenced_names(function) -> set:
+    """Every global or attribute name the function's code refers to,
+    including nested code (comprehensions, lambdas, inner functions)."""
+
+    def walk(code):
+        names = set(code.co_names)
+        for constant in code.co_consts:
+            if isinstance(constant, types.CodeType):
+                names |= walk(constant)
+        return names
+
+    return walk(inspect.unwrap(function).__code__)
+
+
+def foreign_values(value) -> list:
+    """Every string inside value (nested lists, tuples, dicts) that carries
+    a foreign marker."""
+    if isinstance(value, str):
+        return [value] if FOREIGN in value else []
+    if isinstance(value, dict):
+        value = list(value.keys()) + list(value.values())
+    if isinstance(value, (list, tuple, set)):
+        return [found for item in value for found in foreign_values(item)]
+    return []
+
+
 @skipIf(
     not settings.ENABLE_CLOUD_RESEARCH_ENVIRONMENTS,
     "Research environments are disabled",
@@ -196,17 +289,22 @@ class RouteRegistryTestCase(ListsAndApiMixin, TestCase):
         self.assertEqual(sorted(set(names) - set(ROUTES)), [], "unclassified routes")
         self.assertEqual(sorted(set(ROUTES) - set(names)), [], "routes that are gone")
 
-    def answered_methods(self, url, body, form=False):
-        """Yield (method, response) for each method the route accepts.
+    def answered_methods(self, url, body, form=False, pattern=None):
+        """Yield (method, response) for each method the route accepts: the
+        methods its view declares, or every HTTP method when it declares
+        none.
 
         API calls and list fetches are reset before each request, so checks
         made in the loop body see that request's calls only.
         """
+        methods = methods_for(pattern) if pattern is not None else ALL_METHODS
+        declared = declared_methods(pattern.callback) if pattern else None
         answered = 0
-        for method in METHODS:
+        for method in methods:
             self.reset_calls()
             response = self.send(method, url, body, form=form)
             if response.status_code == 405:
+                self.assertIsNone(declared, f"{method} {url} declared but refused")
                 continue
             answered += 1
             yield method, response
@@ -233,7 +331,9 @@ class RouteRegistryTestCase(ListsAndApiMixin, TestCase):
             url, body = self.foreign_request(pattern)
             expected = EXPECTED_STATUS.get(pattern.name, 404)
             form = "request.POST" in view_source(pattern)
-            for method, response in self.answered_methods(url, body, form=form):
+            for method, response in self.answered_methods(
+                url, body, form=form, pattern=pattern
+            ):
                 if response.status_code != expected:
                     failures.append(f"{method} {pattern.name}: {response.status_code}")
                 if self.called_api():
@@ -257,7 +357,7 @@ class RouteRegistryTestCase(ListsAndApiMixin, TestCase):
                 pattern, {"share_id": share.pk, "bucket_name": "not-listed-bucket"}
             )
             expected = EXPECTED_STATUS.get(pattern.name, 404)
-            for method, response in self.answered_methods(url, body):
+            for method, response in self.answered_methods(url, body, pattern=pattern):
                 if response.status_code != expected:
                     failures.append(f"{method} {pattern.name}: {response.status_code}")
                 if self.called_api():
@@ -290,7 +390,9 @@ class RouteRegistryTestCase(ListsAndApiMixin, TestCase):
         for pattern in patterns_in(BUCKET_API):
             url, body = self.foreign_request(pattern, extra)
             form = "request.POST" in view_source(pattern)
-            for method, response in self.answered_methods(url, body, form=form):
+            for method, response in self.answered_methods(
+                url, body, form=form, pattern=pattern
+            ):
                 calls = [
                     (name, mock.call_args)
                     for name, mock in self.api_calls.items()
@@ -318,7 +420,9 @@ class RouteRegistryTestCase(ListsAndApiMixin, TestCase):
             )
             expected = EXPECTED_STATUS.get(pattern.name, 404)
             form = "request.POST" in view_source(pattern)
-            for method, response in self.answered_methods(url, body, form=form):
+            for method, response in self.answered_methods(
+                url, body, form=form, pattern=pattern
+            ):
                 if response.status_code != expected:
                     failures.append(f"{method} {pattern.name}: {response.status_code}")
                 if self.called_api():
@@ -348,7 +452,9 @@ class RouteRegistryTestCase(ListsAndApiMixin, TestCase):
             invite = bucket_invite if "bucket" in pattern.name else billing_invite
             url, body = self.foreign_request(pattern, {"token": str(invite.token)})
             form = "request.POST" in view_source(pattern)
-            for method, response in self.answered_methods(url, body, form=form):
+            for method, response in self.answered_methods(
+                url, body, form=form, pattern=pattern
+            ):
                 if self.called_api():
                     failures.append(f"{method} {pattern.name}: {self.called_api()}")
                 if response.status_code == 200 and response.context is not None:
@@ -367,7 +473,9 @@ class RouteRegistryTestCase(ListsAndApiMixin, TestCase):
         for pattern in patterns_in(ADMIN):
             url, body = self.foreign_request(pattern, {"group_name": "group"})
             form = "request.POST" in view_source(pattern)
-            for method, response in self.answered_methods(url, body, form=form):
+            for method, response in self.answered_methods(
+                url, body, form=form, pattern=pattern
+            ):
                 refused = response.status_code == 403 or (
                     response.status_code == 200
                     and "environment/error_template.html"
@@ -390,4 +498,72 @@ class RouteRegistryTestCase(ListsAndApiMixin, TestCase):
             for field in TARGET_FIELDS + ("bucket_name", "token", "share_id"):
                 if f'.get("{field}")' in source or f'["{field}"]' in source:
                     failures.append(f"{pattern.name}: reads {field}")
+        self.assertEqual(failures, [])
+
+    def test_no_route_passes_another_users_target_to_the_api(self):
+        """Every route, whatever its class, with target and acting-user fields
+        set to another user's value in the URL, the query string and the body
+        (JSON and form), with every method it accepts: no API call carries one
+        of those values. The fields go all together and also one at a time,
+        so an early refusal caused by one field cannot hide another field's
+        path. (A client-sent user_id is refused before any view runs; that is
+        tested in test_acting_user.) A shared bucket's name is passed on only
+        by the routes the API authorises for the named user (checked above)."""
+        self.client.raise_request_exception = False
+        sent = [name for name in FOREIGN_FIELDS if name != "user_id"]
+        everything = {field: f"{FOREIGN}{field}" for field in sent}
+        payloads = [everything] + [{field: f"{FOREIGN}{field}"} for field in sent]
+        failures = []
+        requests_sent = 0
+        for pattern in environment.urls.urlpatterns:
+            arguments = {name: f"{FOREIGN}{name}" for name in route_arguments(pattern)}
+            path = reverse(pattern.name, kwargs=arguments)
+            allowed = (
+                {f"{FOREIGN}bucket_name"}
+                if ROUTES.get(pattern.name) == BUCKET_API
+                else set()
+            )
+            for payload in payloads:
+                body = {**OTHER_FIELDS, **payload}
+                url = path + "?" + urlencode(payload)
+                for form in (False, True) if payload is everything else (False,):
+                    for method, _response in self.answered_methods(
+                        url, body, form=form, pattern=pattern
+                    ):
+                        requests_sent += 1
+                        for name, mock in self.api_calls.items():
+                            for call in mock.call_args_list:
+                                carried = (
+                                    set(
+                                        foreign_values(list(call.args))
+                                        + foreign_values(call.kwargs)
+                                    )
+                                    - allowed
+                                )
+                                if carried:
+                                    failures.append(
+                                        f"{method} {pattern.name} -> {name}: "
+                                        f"{sorted(carried)}"
+                                    )
+        self.assertGreater(requests_sent, 3000)
+        self.assertEqual(sorted(set(failures)), [])
+
+    def test_routes_without_a_target_use_only_account_services(self):
+        """A route without a target may call only the services that act on
+        the signed-in user's own account and lists. The check reads the
+        view's code, so it holds whatever the view's parameters are called
+        and however it passes them on."""
+        service_names = {
+            name
+            for module in (environment.services, environment.api)
+            for name, function in vars(module).items()
+            if callable(function)
+            and getattr(function, "__module__", "") == module.__name__
+        }
+        failures = []
+        for pattern in patterns_in(NO_TARGET):
+            used = referenced_names(pattern.callback) & service_names
+            extra = used - NO_TARGET_SERVICES
+            if extra:
+                failures.append(f"{pattern.name}: {sorted(extra)}")
         self.assertEqual(failures, [])
