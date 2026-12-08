@@ -864,7 +864,11 @@ def _get_project_for_environment(
     GetAvailableEnvironmentsFailed,
     lambda user: {"user_email": user.cloud_identity.email},
 )
-def get_active_environments(user: User) -> Iterable[ResearchEnvironment]:
+def _listed_active_environments(
+    user: User,
+) -> Tuple[list[ResearchEnvironment], list[ResearchEnvironment]]:
+    """The user's active workbenches: those in workspaces the user owns, and
+    those in other users' workspaces that are shared with the user."""
     email = user.cloud_identity.email
     # Own drafts are resolved in every submission state (no author-editable
     # filter): a submitted draft's workbench must still deserialize with its
@@ -879,19 +883,31 @@ def get_active_environments(user: User) -> Iterable[ResearchEnvironment]:
     # Process through full workspace deserialization to capture all service errors
     workspaces = deserialize_workspaces(data, projects)
 
-    # Extract all environments from all workspaces
-    all_environments = []
+    owned, shared_with_user = [], []
     for workspace in workspaces:
-        if hasattr(workspace, "workbenches") and workspace.workbenches:
-            all_environments.extend(workspace.workbenches)
+        listed = (
+            owned if getattr(workspace, "is_owner", False) is True else shared_with_user
+        )
+        # A workbench that is still being created is listed as an
+        # EntityScaffolding, which has no is_active and no project to check
+        # access against.
+        listed.extend(
+            environment
+            for environment in getattr(workspace, "workbenches", None) or []
+            if isinstance(environment, ResearchEnvironment) and environment.is_active
+        )
+    return owned, shared_with_user
 
-    # A workbench that is still being created is listed as an EntityScaffolding,
-    # which has no is_active and no project to check access against.
-    return [
-        environment
-        for environment in all_environments
-        if isinstance(environment, ResearchEnvironment) and environment.is_active
-    ]
+
+def get_active_environments(user: User) -> Iterable[ResearchEnvironment]:
+    """The active workbenches in workspaces the user owns."""
+    return _listed_active_environments(user)[0]
+
+
+def get_collaborative_environments(user: User) -> Iterable[ResearchEnvironment]:
+    """The active workbenches in other users' workspaces that are shared with
+    the user as a collaborator."""
+    return _listed_active_environments(user)[1]
 
 
 def get_environments_with_projects(
@@ -944,7 +960,22 @@ def get_workspace_workflows(user: User) -> Iterable[Workflow]:
 def get_environment_project_pairs_with_expired_access(
     user: User,
 ) -> Iterable[Tuple[ResearchEnvironment, Any]]:
-    active_environments = get_active_environments(user)
+    """Workbenches in the user's own workspaces whose dataset the user can no
+    longer access, with their projects."""
+    return _pairs_with_expired_access(user, get_active_environments(user))
+
+
+def get_collaborations_with_expired_access(
+    user: User,
+) -> Iterable[Tuple[ResearchEnvironment, Any]]:
+    """Workbenches shared with the user in other users' workspaces whose
+    dataset the user can no longer access, with their projects."""
+    return _pairs_with_expired_access(user, get_collaborative_environments(user))
+
+
+def _pairs_with_expired_access(
+    user: User, active_environments: Iterable[ResearchEnvironment]
+) -> Iterable[Tuple[ResearchEnvironment, Any]]:
     if not active_environments:
         return []
     projects = _get_projects_for_environments(active_environments, user)
