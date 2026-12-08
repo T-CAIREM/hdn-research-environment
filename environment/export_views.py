@@ -20,6 +20,7 @@ from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET, require_POST
 
 import environment.export_requests as export_requests
+from environment.services import parse_api_datetime
 from environment.decorators import cloud_identity_required, console_permission_required
 from environment.export_requests import ExportRequestFailed
 from environment.forms import ExportDenyForm, ExportReleaseForm
@@ -102,16 +103,26 @@ def export_review_queue(request):
     state = request.GET.get("state") or "pending_release"
     if state not in export_requests.REVIEW_STATES:
         state = "pending_release"
+    # The API's paging cursor, passed back as the API gave it; the API checks it.
+    cursor = request.GET.get("cursor") or None
+    if cursor is not None and (len(cursor) > 500 or not cursor.isprintable()):
+        cursor = None
     error = None
+    page = {"records": [], "total": None, "next_cursor": None}
     try:
-        records = export_requests.list_reviews(request.user, state)
+        page = export_requests.list_reviews(request.user, state, cursor)
     except ExportRequestFailed as failure:
-        records, error = [], str(failure)
+        error = str(failure)
     return render(
         request,
         "environment/admin/export_review_queue.html",
         {
-            "requests": [export_requests.describe(record) for record in records],
+            "requests": [
+                export_requests.describe(record) for record in page["records"]
+            ],
+            "total": page["total"],
+            "next_cursor": page["next_cursor"],
+            "paged": cursor is not None,
             "state": state,
             "states": [
                 (name, export_requests.STATE_LABELS[name])
@@ -153,21 +164,40 @@ def _review_failure(request, failure: ExportRequestFailed, export_id) -> None:
     """Show why a review action was not done. When another reviewer already
     decided, say who and when."""
     if failure.code == "not_pending":
-        try:
-            record = export_requests.get_review(request.user, export_id)
-        except ExportRequestFailed:
-            messages.error(request, "This request has already been decided.")
-            return
+        state = failure.extra.get("state")
+        decided_at = parse_api_datetime(failure.extra.get("decided_at"))
+        reviewed_by = failure.extra.get("reviewed_by")
+        if not isinstance(state, str):
+            # An answer without the decision: read the record.
+            try:
+                record = export_requests.get_review(request.user, export_id)
+            except ExportRequestFailed:
+                messages.error(request, "This request has already been decided.")
+                return
+            state, decided_at, reviewed_by = (
+                record.state,
+                record.reviewed_at,
+                record.reviewed_by,
+            )
         when = (
-            date_format(localtime(record.reviewed_at), "j F Y, H:i")
-            if record.reviewed_at
+            date_format(localtime(decided_at), "j F Y, H:i")
+            if decided_at
             else "an unknown time"
         )
+        who = reviewed_by if isinstance(reviewed_by, str) and reviewed_by else None
         messages.error(
             request,
-            "This request was already decided: "
-            f"{export_requests.STATE_LABELS.get(record.state, record.state)} "
-            f"by {record.reviewed_by or 'another reviewer'} on {when}.",
+            "This request is no longer waiting for release: "
+            f"{export_requests.STATE_LABELS.get(state, state)}"
+            f"{f' by {who}' if who else ''} on {when}.",
+        )
+        return
+    if failure.code == "not_inspectable":
+        state = failure.extra.get("state")
+        messages.error(
+            request,
+            f"{failure} This request is "
+            f"{export_requests.STATE_LABELS.get(state, 'in another state').lower()}.",
         )
         return
     messages.error(request, str(failure))
@@ -209,7 +239,8 @@ def export_review_deny(request, export_id):
             request.user,
             export_id,
             form.cleaned_data["deny_reason"],
-            form.cleaned_data["note"],
+            note=form.cleaned_data["note"],
+            requester_note=form.cleaned_data["requester_note"],
         )
     except ExportRequestFailed as failure:
         _review_failure(request, failure, export_id)

@@ -44,10 +44,11 @@
         <dt class="col-sm-3">Expires if not reviewed</dt><dd class="col-sm-9">{{ record.hold_expires_at|date:"j M Y, H:i"|default:"" }}</dd>
         <dt class="col-sm-3">Reviewed</dt><dd class="col-sm-9">{{ record.reviewed_at|date:"j M Y, H:i"|default:"" }} {% if record.reviewed_by %}by {{ record.reviewed_by }}{% endif %}</dd>
         {% if record.deny_reason %}<dt class="col-sm-3">Reason</dt><dd class="col-sm-9">{{ request_info.deny_text }}</dd>{% endif %}
-        {% if record.review_note %}<dt class="col-sm-3">Review note</dt><dd class="col-sm-9">{{ record.review_note }}</dd>{% endif %}
+        {% if record.deny_note %}<dt class="col-sm-3">Note to the requester</dt><dd class="col-sm-9">{{ record.deny_note }}</dd>{% endif %}
+        {% if record.review_note %}<dt class="col-sm-3">Internal note</dt><dd class="col-sm-9">{{ record.review_note }}</dd>{% endif %}
         <dt class="col-sm-3">Checks</dt>
         <dd class="col-sm-9">
-          {% for key, value in record.check_summary.items %}{{ key }}: {{ value }}{% if not forloop.last %}; {% endif %}{% endfor %}
+          {% for label, value in request_info.check_facts %}{{ label }}: {{ value }}{% if not forloop.last %}; {% endif %}{% endfor %}
         </dd>
         <dt class="col-sm-3">Requester history (30 days)</dt>
         <dd class="col-sm-9">
@@ -75,11 +76,13 @@
         <p class="text-muted">No staff actions yet.</p>
       {% endif %}
 
-      <form method="post" action="{% url 'export_review_inspect' export_id=record.export_id %}" class="mb-3">
+      {% if record.state == "pending_release" or record.state == "released" %}
+      <form method="post" action="{% url 'export_review_inspect' export_id=record.export_id %}" class="mb-3" id="export-inspect-form">
         {% csrf_token %}
         <button type="submit" class="btn btn-sm btn-secondary">Inspect file</button>
-        <small class="text-muted">Shows a short-lived link to the platform's copy; every link issued is recorded.</small>
+        <small class="text-muted">Shows a link to the platform's copy; every link issued is recorded.</small>
       </form>
+      {% endif %}
 
       {% if record.state == "pending_release" %}
         <div class="row">

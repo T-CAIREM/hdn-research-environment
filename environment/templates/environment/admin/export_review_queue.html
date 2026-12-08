@@ -15,6 +15,11 @@
       </select>
       <button type="submit" class="btn btn-sm btn-secondary">Show</button>
     </form>
+    {% if total is not None and not error %}
+      <p id="export-review-total">
+        {{ total }} request{{ total|pluralize }} in this state{% if requests %}; showing {{ requests|length }} on this page{% endif %}.
+      </p>
+    {% endif %}
     {% if error %}
       <div class="alert alert-danger" role="alert">{{ error }}</div>
     {% elif not requests %}
@@ -79,6 +84,10 @@
         </tbody>
       </table>
     {% endif %}
+    <nav aria-label="Pages" class="mt-2">
+      {% if paged %}<a class="btn btn-sm btn-secondary" href="{% url 'export_review_queue' %}?state={{ state|urlencode }}">First page</a>{% endif %}
+      {% if next_cursor %}<a class="btn btn-sm btn-secondary" id="export-review-next" href="{% url 'export_review_queue' %}?state={{ state|urlencode }}&amp;cursor={{ next_cursor|urlencode }}">Next page</a>{% endif %}
+    </nav>
   </div>
 </div>
 {% endblock %}

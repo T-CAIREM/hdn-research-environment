@@ -379,13 +379,15 @@ def get_export_request_link(export_id, user_email: str) -> Request:
 
 @api_request
 def list_export_reviews(
-    staff_email: str, state: str = "pending_release", limit: int = 50
+    staff_email: str,
+    state: str = "pending_release",
+    limit: int = 50,
+    cursor: Optional[str] = None,
 ) -> Request:
-    return Request(
-        "GET",
-        url="/sharing/export/review",
-        params={"staff_email": staff_email, "state": state, "limit": limit},
-    )
+    params = {"staff_email": staff_email, "state": state, "limit": limit}
+    if cursor:
+        params["cursor"] = cursor
+    return Request("GET", url="/sharing/export/review", params=params)
 
 
 @api_request
@@ -409,11 +411,18 @@ def release_export(export_id, staff_email: str, note: Optional[str] = None) -> R
 
 @api_request
 def deny_export(
-    export_id, staff_email: str, deny_reason: str, note: Optional[str] = None
+    export_id,
+    staff_email: str,
+    deny_reason: str,
+    note: Optional[str] = None,
+    requester_note: Optional[str] = None,
 ) -> Request:
+    """note stays with staff; requester_note is shown to the requester."""
     json = {"staff_email": staff_email, "deny_reason": deny_reason}
     if note:
         json["note"] = note
+    if requester_note:
+        json["requester_note"] = requester_note
     return Request(
         "POST", url=f"/sharing/export/review/{_export_id(export_id)}/deny", json=json
     )

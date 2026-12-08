@@ -270,6 +270,8 @@ class ExportHeld:
     size: Optional[int] = None
     format: Optional[str] = None
     hold_expires_at: Optional[datetime] = None
+    # Released: links can be obtained until then.
+    link_window_ends_at: Optional[datetime] = None
 
 
 @dataclass
@@ -300,6 +302,9 @@ class ExportRequest:
     reviewed_by: Optional[str] = None
     review_note: Optional[str] = None
     actions: Optional[list] = None
+    # The reviewer's note to the requester (review_note stays with staff).
+    deny_note: Optional[str] = None
+    link_window_ends_at: Optional[datetime] = None
 
 
 @dataclass

@@ -104,26 +104,38 @@ class HeldExportAnswersTestCase(TestCase):
     def test_repeat_request_of_a_released_file(self):
         result = self.export(
             200,
-            {"state": "released", "code": "export_released", "export_id": EXPORT_ID},
+            {
+                "state": "released",
+                "code": "export_released",
+                "export_id": EXPORT_ID,
+                "link_window_ends_at": "2026-12-22T10:00:00Z",
+            },
         )
         payload, status = export_result_payload(result)
         self.assertEqual(status, 200)
         self.assertEqual(payload["state"], "released")
         self.assertNotIn("signed_url", payload)
         self.assertIn("already been released", payload["message"])
+        self.assertIn("by 22 December 2026", payload["message"])
 
     def test_denied_and_too_many_pending(self):
+        # A generation a reviewer denied: 409 with the denied request's id
+        # and the reviewer's note to the requester.
         result = self.export(
-            403,
+            409,
             {
                 "error": "export_denied",
                 "message": "x",
                 "deny_reason": "contains_data",
+                "deny_note": "Please remove the embedded table.",
                 "export_id": EXPORT_ID,
             },
         )
-        self.assertEqual(result.status, 403)
+        self.assertEqual((result.status, result.export_id), (409, EXPORT_ID))
         self.assertIn("the file contains data", result.message)
+        self.assertIn(
+            'Reviewer\'s note: "Please remove the embedded table."', result.message
+        )
         result = self.export(429, {"error": "too_many_pending", "message": "x"})
         self.assertEqual(result.status, 429)
         self.assertIn("waiting for review", result.message)
@@ -443,7 +455,7 @@ class StaffReviewTestCase(TestCase):
                 reverse("export_review_queue"), {"state": "nonsense"}
             )
         api.assert_called_once_with(
-            staff_email=self.staff_email, state="pending_release"
+            staff_email=self.staff_email, state="pending_release", limit=50, cursor=None
         )
         content = response.content.decode()
         self.assertIn("member@cloud.example.com", content)
@@ -523,6 +535,27 @@ class StaffReviewTestCase(TestCase):
             "another reviewer to the workbench API's list.",
             shown(response),
         )
+        # The 409 says who decided and when.
+        with patch(
+            "environment.api.release_export",
+            return_value=api_answer(
+                409,
+                {
+                    "error": "not_pending",
+                    "state": "denied",
+                    "decided_at": "2026-12-08T12:30:00Z",
+                    "reviewed_by": "other.reviewer@cloud.example.com",
+                },
+            ),
+        ), patch("environment.api.get_export_review") as reread:
+            response = self.post("export_review_release")
+        reread.assert_not_called()
+        (message,) = [text for text in shown(response) if "no longer waiting" in text]
+        self.assertIn(
+            "no longer waiting for release: Not released by other.reviewer", message
+        )
+        self.assertIn("8 December 2026", message)
+        # An answer without them: the record is read.
         with patch(
             "environment.api.release_export",
             return_value=api_answer(409, {"error": "not_pending"}),
@@ -531,16 +564,17 @@ class StaffReviewTestCase(TestCase):
             return_value=api_answer(
                 200,
                 self.staff_record(
-                    "denied",
-                    reviewed_by="other.reviewer@cloud.example.com",
-                    reviewed_at="2026-12-08T12:30:00Z",
+                    "expired",
+                    reviewed_by=None,
+                    reviewed_at="2026-12-09T08:00:00Z",
                 ),
             ),
         ):
             response = self.post("export_review_release")
-        (message,) = [text for text in shown(response) if "already decided" in text]
-        self.assertIn("already decided: Not released by other.reviewer", message)
-        self.assertIn("8 December 2026", message)
+        (message,) = [text for text in shown(response) if "Expired on" in text]
+        self.assertIn(
+            "no longer waiting for release: Expired on 9 December 2026", message
+        )
 
     def test_deny(self):
         with patch("environment.api.deny_export") as api:
@@ -554,7 +588,12 @@ class StaffReviewTestCase(TestCase):
             self.post("export_review_deny", {"deny_reason": "policy", "note": "n"})
         self.assertEqual(
             api.call_args.kwargs,
-            {"staff_email": self.staff_email, "deny_reason": "policy", "note": "n"},
+            {
+                "staff_email": self.staff_email,
+                "deny_reason": "policy",
+                "note": "n",
+                "requester_note": "",
+            },
         )
         with patch(
             "environment.api.deny_export",
@@ -654,12 +693,143 @@ class StaffReviewTestCase(TestCase):
             actions=[
                 {"action": "link", "actor": "member@cloud.example.com", "at": None},
                 {"action": "delete_copy", "actor": None, "at": None},
-                {"action": "expire", "actor": None, "at": None},
+                {"action": "expire_hold", "actor": None, "at": None},
+                {"action": "expire_link_window", "actor": None, "at": None},
+                {"action": "requeue_copy", "actor": None, "at": None},
+                {"action": "copy_failed", "actor": None, "at": None},
+                {"action": "delete_copy_refused", "actor": None, "at": None},
+                {"action": "<b>new</b>", "actor": None, "at": None},
             ],
         )
-        self.assertIn("Download link issued to the requester", content)
-        self.assertIn("Review copy deleted", content)
-        self.assertIn("Expired without review", content)
+        for label in (
+            "Download link issued to the requester",
+            "Review copy deleted",
+            "Expired without review",
+            "Link window ended",
+            "Review copy queued again",
+            "Review copy failed",
+            "Review copy deletion refused by storage",
+            "&lt;b&gt;new&lt;/b&gt;",
+        ):
+            self.assertIn(label, content)
+
+    def test_queue_pages(self):
+        answer = api_answer(
+            200,
+            {
+                "exports": [self.staff_record()],
+                "total": 120,
+                "next_cursor": "c&1<",
+            },
+        )
+        with patch("environment.api.list_export_reviews", return_value=answer) as api:
+            content = self.client.get(reverse("export_review_queue")).content.decode()
+            self.assertIn(
+                "120 requests in this state; showing 1 on this page.", content
+            )
+            self.assertIn("state=pending_release&amp;cursor=c%261%3C", content)
+            self.assertNotIn("First page", content)
+            content = self.client.get(
+                reverse("export_review_queue"), {"state": "released", "cursor": "abc"}
+            ).content.decode()
+            self.assertEqual(api.call_args.kwargs["cursor"], "abc")
+            self.assertEqual(api.call_args.kwargs["state"], "released")
+            self.assertIn("First page", content)
+            self.client.get(reverse("export_review_queue"), {"cursor": "x" * 600})
+            self.assertIsNone(api.call_args.kwargs["cursor"])
+
+    def test_two_notes_on_deny(self):
+        with patch(
+            "environment.api.get_export_review",
+            return_value=api_answer(200, self.staff_record()),
+        ):
+            content = self.client.get(
+                reverse("export_review_detail", kwargs={"export_id": EXPORT_ID})
+            ).content.decode()
+        self.assertIn("Note to the requester (shown to them, optional)", content)
+        self.assertIn("Internal note (staff only, optional)", content)
+        with patch(
+            "environment.api.deny_export",
+            return_value=api_answer(200, self.staff_record("denied")),
+        ) as api:
+            self.post(
+                "export_review_deny",
+                {
+                    "deny_reason": "contains_data",
+                    "note": "seen rows of patient data",
+                    "requester_note": "Remove the embedded table.",
+                },
+            )
+        self.assertEqual(api.call_args.kwargs["note"], "seen rows of patient data")
+        self.assertEqual(
+            api.call_args.kwargs["requester_note"], "Remove the embedded table."
+        )
+        content = self.detail_with(
+            {"fully_checked": True},
+            state="denied",
+            deny_reason="contains_data",
+            deny_note="Remove the <b>table</b>.",
+            review_note="internal <i>only</i>",
+        )
+        self.assertIn("Note to the requester", content)
+        self.assertIn("Remove the &lt;b&gt;table&lt;/b&gt;.", content)
+        self.assertIn("Internal note", content)
+        self.assertIn("internal &lt;i&gt;only&lt;/i&gt;", content)
+
+    def test_inspection_only_while_waiting_or_released(self):
+        self.assertIn(
+            'id="export-inspect-form"', self.detail_with({}, state="pending_release")
+        )
+        self.assertIn(
+            'id="export-inspect-form"', self.detail_with({}, state="released")
+        )
+        self.assertNotIn(
+            'id="export-inspect-form"', self.detail_with({}, state="denied")
+        )
+        for answer, expected in (
+            (
+                api_answer(409, {"error": "not_inspectable", "state": "expired"}),
+                "The copy can be inspected only while the request is waiting for "
+                "release or released. This request is expired.",
+            ),
+            (
+                api_answer(410, {"error": "copy_deleted"}),
+                "The review copy of this file no longer exists.",
+            ),
+        ):
+            with patch("environment.api.inspect_export", return_value=answer):
+                response = self.post("export_review_inspect")
+            self.assertRedirects(
+                response,
+                reverse("export_review_detail", kwargs={"export_id": EXPORT_ID}),
+                fetch_redirect_response=False,
+            )
+            self.assertIn(expected, shown(response))
+
+    def test_unchecked_parts_worded_from_their_codes(self):
+        content = self.detail_with(
+            {
+                "fully_checked": False,
+                "unchecked": [
+                    {
+                        "code": "payload_partly_read",
+                        "text": "numeric payload read in part",
+                    },
+                    {"code": "zip_crc_tensor_members", "text": "zip CRC"},
+                    {"code": "zip_crc_weights_member", "text": "zip CRC"},
+                    {"code": "a_new_code", "text": "A <i>new</i> part"},
+                    {"code": "no_text_either"},
+                ],
+            }
+        )
+        for text in (
+            "<li>The numeric payload was read in part only</li>",
+            "<li>The zip checksums (CRC) of the tensor data members were not verified</li>",
+            "<li>The zip checksum (CRC) of the weights member was not verified</li>",
+            "<li>A &lt;i&gt;new&lt;/i&gt; part</li>",
+        ):
+            self.assertIn(text, content)
+        self.assertNotIn("no_text_either", content)
 
     def test_actions_need_post_and_csrf(self):
         for name in (
@@ -796,7 +966,9 @@ class ExportSettingsHelpTestCase(TestCase):
     def help_for(self, **values):
         cache.set(
             EXPORT_SETTINGS_CACHE_KEY,
-            ExportSettings(enabled=True, allowed_extensions=[".pt"], **values),
+            ExportSettings(
+                **dict({"enabled": True, "allowed_extensions": [".pt"]}, **values)
+            ),
             60,
         )
         self.addCleanup(cache.delete, EXPORT_SETTINGS_CACHE_KEY)
@@ -821,6 +993,22 @@ class ExportSettingsHelpTestCase(TestCase):
             {"allowed_extensions": [], "max_bytes": 1, "release_mode": "other"}
         )
         self.assertIsNone(parsed.release_mode)
+
+    def test_settings_that_did_not_load_turn_download_off(self):
+        parsed = _parse_export_settings(
+            {
+                "enabled": False,
+                "allowed_extensions": [],
+                "max_bytes": 0,
+                "link_expiry_seconds": 0,
+                "release_mode": None,
+            }
+        )
+        self.assertFalse(parsed.enabled)
+        self.assertIsNone(parsed.link_expiry_seconds)
+        self.assertIsNone(parsed.release_mode)
+        text = self.help_for(max_bytes=0, link_expiry_seconds=None, enabled=False)
+        self.assertIn("not available right now", text)
 
     def test_help_while_held(self):
         text = self.help_for(
@@ -963,3 +1151,117 @@ class CopyFailureNotificationTestCase(TestCase):
             'Your download request for "model.pt" could not be completed', message
         )
         self.assertIn("could not be checked or copied for review", message)
+
+
+@skipIf(
+    not settings.ENABLE_CLOUD_RESEARCH_ENVIRONMENTS,
+    "Research environments are disabled",
+)
+class RequesterOutcomesTestCase(TestCase):
+    """What the requester sees at each end of a request (v1.4.1)."""
+
+    def setUp(self):
+        self.user = create_user("member")
+        self.client.force_login(self.user)
+        cache.clear()
+
+    def page(self, records):
+        with patch(
+            "environment.api.list_export_requests",
+            return_value=api_answer(200, {"exports": records}),
+        ):
+            return self.client.get(
+                reverse("shared_bucket_export_requests")
+            ).content.decode()
+
+    def test_outcomes_in_plain_words(self):
+        content = self.page(
+            [
+                record(
+                    "released",
+                    reviewed_at="2026-12-09T10:00:00Z",
+                    link_window_ends_at="2026-12-23T10:00:00Z",
+                ),
+                record(
+                    "denied",
+                    export_id=OTHER_EXPORT_ID,
+                    deny_reason="excessive_text",
+                    deny_note="Strip the <b>tokenizer</b> dump.",
+                    reviewed_at="2026-12-09T10:00:00Z",
+                ),
+                record(
+                    "expired",
+                    export_id="11111111-1111-4111-8111-111111111111",
+                    reviewed_at="2026-12-09T10:00:00Z",
+                ),
+                record("expired", export_id="22222222-2222-4222-8222-222222222222"),
+                record(
+                    "refused",
+                    export_id="33333333-3333-4333-8333-333333333333",
+                    error="copy_not_completed",
+                ),
+            ]
+        )
+        self.assertIn("Get the link by 23 Dec 2026", content)
+        self.assertIn(
+            "Reviewer's note: Strip the &lt;b&gt;tokenizer&lt;/b&gt; dump.",
+            content,
+        )
+        self.assertIn(
+            "The time to get download links for this released file has ended.", content
+        )
+        self.assertIn("No staff member reviewed the request in time", content)
+        self.assertIn("The copy for review did not finish in time.", content)
+
+    def test_link_answers(self):
+        for answer, expected in (
+            (
+                api_answer(410, {"error": "copy_deleted"}),
+                "The platform&#x27;s copy of this file no longer exists.",
+            ),
+            (
+                api_answer(409, {"error": "export_not_released", "state": "expired"}),
+                "This request has expired, so no download link can be issued.",
+            ),
+        ):
+            with patch("environment.api.get_export_request_link", return_value=answer):
+                response = self.client.post(
+                    reverse(
+                        "shared_bucket_export_link", kwargs={"export_id": EXPORT_ID}
+                    ),
+                    follow=False,
+                )
+            messages_text = " ".join(
+                str(message) for message in get_messages(response.wsgi_request)
+            )
+            self.assertIn(expected.replace("&#x27;", "'"), messages_text)
+
+    def test_released_status_names_the_window(self):
+        with patch(
+            "environment.api.get_export_request",
+            return_value=api_answer(
+                200, record("released", link_window_ends_at="2026-12-23T10:00:00Z")
+            ),
+        ):
+            data = self.client.get(
+                reverse("shared_bucket_export_status", kwargs={"export_id": EXPORT_ID})
+            ).json()
+        self.assertEqual(
+            data["message"],
+            "Released. Get the download link from your download requests by "
+            "23 December 2026.",
+        )
+
+    def test_denial_notice_carries_the_note(self):
+        export_requests.notify_decisions(
+            self.user,
+            [
+                export_requests._record(
+                    record("denied", deny_reason="policy", deny_note="See the DUA.")
+                )
+            ],
+        )
+        (message,) = Notification.objects.filter(recipient=self.user).values_list(
+            "message", flat=True
+        )
+        self.assertIn('Reviewer\'s note: "See the DUA."', message)

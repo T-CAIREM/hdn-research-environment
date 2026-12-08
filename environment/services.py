@@ -2272,6 +2272,13 @@ def deny_reason_message(deny_reason) -> str:
     return DENY_REASON_MESSAGES.get(deny_reason, DENY_REASON_MESSAGES["other"])
 
 
+def reviewer_note_text(deny_note) -> str:
+    """The reviewer's note to the requester, as a sentence to append."""
+    if not isinstance(deny_note, str) or not deny_note.strip():
+        return ""
+    return f' Reviewer\'s note: "{deny_note.strip()[:1000]}"'
+
+
 def export_guidance(reason, filename) -> Optional[str]:
     """Which extra help to show with a refused file, if any."""
     if reason == "keeps_training_data" and str(filename or "").lower().endswith(".rds"):
@@ -2284,6 +2291,7 @@ def export_refusal_message(
     export_settings: Optional[ExportSettings] = None,
     retry_after_seconds: Optional[int] = None,
     deny_reason: Optional[str] = None,
+    deny_note: Optional[str] = None,
 ) -> str:
     """The text shown to the user for a refusal code."""
     export_settings = export_settings or get_export_settings()
@@ -2318,8 +2326,8 @@ def export_refusal_message(
     if code == "export_denied":
         return (
             "A reviewer did not release this file "
-            f"({deny_reason_message(deny_reason)}). Change the file and request "
-            "the download again."
+            f"({deny_reason_message(deny_reason)}).{reviewer_note_text(deny_note)} "
+            "Change the file and request the download again."
         )
     if code == "not_checkable":
         return (
@@ -2446,7 +2454,10 @@ def request_shared_bucket_export(
             bucket_name,
         )
     message = export_refusal_message(
-        code, retry_after_seconds=retry_after, deny_reason=data.get("deny_reason")
+        code,
+        retry_after_seconds=retry_after,
+        deny_reason=data.get("deny_reason"),
+        deny_note=data.get("deny_note"),
     )
     reason = data.get("reason") if isinstance(data.get("reason"), str) else None
     message = export_reason_message(reason) or message
@@ -2520,6 +2531,7 @@ def _held_export(response, data: dict, full_path: str) -> Optional[ExportHeld]:
         size=data.get("size") if isinstance(data.get("size"), int) else None,
         format=data.get("format"),
         hold_expires_at=parse_api_datetime(data.get("hold_expires_at")),
+        link_window_ends_at=parse_api_datetime(data.get("link_window_ends_at")),
     )
 
 
@@ -2584,9 +2596,14 @@ def held_export_message(held: ExportHeld) -> str:
     if held.state == "checking":
         return CHECKING_MESSAGE
     if held.state == "released":
+        until = (
+            f" by {date_format(localtime(held.link_window_ends_at), 'j F Y')}"
+            if held.link_window_ends_at
+            else ""
+        )
         return (
             "This file has already been released. Get the download link from "
-            "your download requests."
+            f"your download requests{until}."
         )
     expires = (
         f" If it is not reviewed by {date_format(localtime(held.hold_expires_at), 'j F Y')}, "

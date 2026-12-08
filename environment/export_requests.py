@@ -40,6 +40,7 @@ from environment.services import (
     format_duration,
     localtime,
     parse_api_datetime,
+    reviewer_note_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -53,7 +54,7 @@ STATE_LABELS = {
     "pending_release": "Waiting for release by staff",
     "released": "Released",
     "denied": "Not released",
-    "expired": "Expired without review",
+    "expired": "Expired",
 }
 
 # The states staff can list (the API accepts any).
@@ -88,6 +89,10 @@ LINK_MESSAGES = {
     "not_authorized": "You no longer have access to this bucket.",
     "not_a_shared_bucket": "You no longer have access to this bucket.",
     "not_found": "This download request was not found.",
+    "copy_deleted": (
+        "The platform's copy of this file no longer exists. Request the download "
+        "again from the file manager."
+    ),
     "export_unavailable": (
         "The download link could not be issued right now. Please try again later."
     ),
@@ -108,6 +113,11 @@ REVIEW_MESSAGES = {
         "The request could not be completed. Please contact support."
     ),
     "not_found": "This export request was not found.",
+    "not_inspectable": (
+        "The copy can be inspected only while the request is waiting for release "
+        "or released."
+    ),
+    "copy_deleted": "The review copy of this file no longer exists.",
     "export_unavailable": (
         "Export review is not available right now. Please try again later."
     ),
@@ -119,9 +129,38 @@ ACTION_LABELS = {
     "deny": "Denied",
     "inspect": "Inspected (link issued to staff)",
     "link": "Download link issued to the requester",
-    "expire": "Expired without review",
+    "expire_hold": "Expired without review",
+    "expire_link_window": "Link window ended",
+    "requeue_copy": "Review copy queued again",
+    "copy_failed": "Review copy failed",
     "delete_copy": "Review copy deleted",
+    "delete_copy_refused": "Review copy deletion refused by storage",
 }
+
+# What the automatic checks did not read, by the API's stable code.
+UNCHECKED_LABELS = {
+    "payload_partly_read": "The numeric payload was read in part only",
+    "zip_crc_tensor_members": (
+        "The zip checksums (CRC) of the tensor data members were not verified"
+    ),
+    "zip_crc_weights_member": (
+        "The zip checksum (CRC) of the weights member was not verified"
+    ),
+}
+
+# The check summary's figures shown to staff, in this order.
+CHECK_FACTS = (
+    ("text_bytes", "text bytes"),
+    ("text_budget", "text budget"),
+    ("row_lines_max", "longest run of row-like lines"),
+    ("payload_result", "payload"),
+    ("payload_windows", "payload windows read"),
+    ("payload_checked_bytes", "payload bytes read"),
+    ("payload_bytes", "payload bytes"),
+    ("fully_checked", "read in full"),
+)
+
+REVIEW_PAGE_SIZE = 50
 
 NOTIFY_STATES = ("released", "denied")
 # A refusal is told when the user was told the request was being checked:
@@ -173,6 +212,8 @@ def _send(call, messages: dict):
         status,
         state=data.get("state"),
         deny_reason=data.get("deny_reason"),
+        decided_at=data.get("decided_at"),
+        reviewed_by=data.get("reviewed_by"),
     )
 
 
@@ -237,6 +278,8 @@ def _record(data) -> Optional[ExportRequest]:
         reviewed_by=text("reviewed_by"),
         review_note=text("review_note"),
         actions=actions,
+        deny_note=text("deny_note"),
+        link_window_ends_at=parse_api_datetime(data.get("link_window_ends_at")),
     )
 
 
@@ -263,13 +306,25 @@ def status_message(record: ExportRequest) -> str:
             f"it. There is no download link yet.{expires}"
         )
     if state == "released":
-        return "Released. Get the download link from your download requests."
+        until = (
+            f" by {_day(record.link_window_ends_at)}"
+            if record.link_window_ends_at
+            else ""
+        )
+        return f"Released. Get the download link from your download requests{until}."
     if state == "denied":
         return (
             "A reviewer did not release this file "
             f"({deny_reason_message(record.deny_reason)})."
+            f"{reviewer_note_text(record.deny_note)}"
         )
     if state == "expired":
+        if record.reviewed_at:
+            # Released, and the time to get links for it ended.
+            return (
+                "The time to get download links for this released file has ended. "
+                "Request the download again if you need it."
+            )
         return (
             "No staff member reviewed the request in time, so it expired. Request "
             "the download again."
@@ -285,6 +340,11 @@ def status_message(record: ExportRequest) -> str:
                 "The file could not be checked or copied for review. Request the "
                 "download again."
             )
+        if record.error == "copy_not_completed":
+            return (
+                "The copy for review did not finish in time. Request the download "
+                "again."
+            )
         return export_reason_message(record.reason) or (
             export_refusal_message(record.error)
             if record.error in EXPORT_REFUSAL_CODES
@@ -293,6 +353,10 @@ def status_message(record: ExportRequest) -> str:
     if state in ("allowed", "reissued"):
         return "A download link was issued for this file."
     return ""
+
+
+def _day(value) -> str:
+    return date_format(localtime(value), "j F Y")
 
 
 def status_payload(record: ExportRequest) -> dict:
@@ -330,11 +394,15 @@ def check_coverage(summary) -> dict:
     fully_checked = summary.get("fully_checked")
     if not isinstance(fully_checked, bool):
         fully_checked = None
-    unchecked = summary.get("unchecked")
     unchecked: List[str] = [
-        item[:300]
-        for item in (unchecked if isinstance(unchecked, list) else [])
-        if isinstance(item, str)
+        text
+        for text in map(
+            _unchecked_text,
+            summary.get("unchecked")
+            if isinstance(summary.get("unchecked"), list)
+            else [],
+        )
+        if text
     ][:20]
 
     def number(name):
@@ -359,6 +427,17 @@ def check_coverage(summary) -> dict:
     }
 
 
+def _unchecked_text(item) -> Optional[str]:
+    """One part the checks did not read: worded from its code, else the API's
+    text."""
+    if isinstance(item, dict):
+        code, text = item.get("code"), item.get("text")
+        if isinstance(code, str) and code in UNCHECKED_LABELS:
+            return UNCHECKED_LABELS[code]
+        return text[:300] if isinstance(text, str) and text else None
+    return item[:300] if isinstance(item, str) and item else None
+
+
 def describe(record: ExportRequest) -> dict:
     """What to show for a record: labels and plain-word reasons."""
     return {
@@ -377,6 +456,12 @@ def describe(record: ExportRequest) -> dict:
             else None
         ),
         "coverage": check_coverage(record.check_summary),
+        "check_facts": [
+            (label, record.check_summary[key])
+            for key, label in CHECK_FACTS
+            if isinstance(record.check_summary, dict)
+            and isinstance(record.check_summary.get(key), (str, int, float, bool))
+        ],
         "actions": [
             dict(action, label=ACTION_LABELS.get(action["action"], action["action"]))
             for action in record.actions or []
@@ -437,13 +522,21 @@ def request_link(user, export_id) -> ExportLink:
     except ExportRequestFailed as error:
         if error.code == "export_not_released":
             state = error.extra.get("state")
-            message = (
-                "A reviewer did not release this file "
-                f"({deny_reason_message(error.extra.get('deny_reason'))})."
-                if state == "denied"
-                else "This request has not been released, so there is no "
-                f"download link ({STATE_LABELS.get(state, 'not released')})."
-            )
+            if state == "denied":
+                message = (
+                    "A reviewer did not release this file "
+                    f"({deny_reason_message(error.extra.get('deny_reason'))})."
+                )
+            elif state == "expired":
+                message = (
+                    "This request has expired, so no download link can be issued. "
+                    "Request the download again from the file manager."
+                )
+            else:
+                message = (
+                    "This request has not been released, so there is no download "
+                    f"link ({STATE_LABELS.get(state, 'not released')})."
+                )
             raise ExportRequestFailed(error.code, message, error.status) from error
         raise
     signed_url = data.get("signed_url")
@@ -457,10 +550,19 @@ def request_link(user, export_id) -> ExportLink:
 # Staff side ----------------------------------------------------------------
 
 
-def list_reviews(staff, state: str = "pending_release") -> list:
-    """Export requests in that state, oldest first, as staff see them."""
+def list_reviews(
+    staff, state: str = "pending_release", cursor: Optional[str] = None
+) -> dict:
+    """One page of export requests in that state, oldest first, as staff see
+    them: {"records", "total", "next_cursor"}. The cursor is the API's own,
+    passed back as it gave it."""
     data = _send(
-        lambda: api.list_export_reviews(staff_email=_email(staff), state=state),
+        lambda: api.list_export_reviews(
+            staff_email=_email(staff),
+            state=state,
+            limit=REVIEW_PAGE_SIZE,
+            cursor=cursor,
+        ),
         REVIEW_MESSAGES,
     )
     exports = data.get("exports")
@@ -468,7 +570,17 @@ def list_reviews(staff, state: str = "pending_release") -> list:
         raise ExportRequestFailed(
             "export_unavailable", REVIEW_MESSAGES["export_unavailable"], 502
         )
-    return [record for record in map(_record, exports) if record is not None]
+    total = data.get("total")
+    next_cursor = data.get("next_cursor")
+    return {
+        "records": [record for record in map(_record, exports) if record is not None],
+        "total": total
+        if isinstance(total, int) and not isinstance(total, bool)
+        else None,
+        "next_cursor": next_cursor
+        if isinstance(next_cursor, str) and next_cursor
+        else None,
+    }
 
 
 def get_review(staff, export_id) -> ExportRequest:
@@ -490,13 +602,17 @@ def release(staff, export_id, note: str = "") -> ExportRequest:
     )
 
 
-def deny(staff, export_id, deny_reason: str, note: str = "") -> ExportRequest:
+def deny(
+    staff, export_id, deny_reason: str, note: str = "", requester_note: str = ""
+) -> ExportRequest:
+    """note stays with staff; requester_note is shown to the requester."""
     return _decided(
         lambda: api.deny_export(
             export_id,
             staff_email=_email(staff),
             deny_reason=deny_reason,
             note=note,
+            requester_note=requester_note,
         )
     )
 
@@ -543,6 +659,7 @@ def _decision_message(record: ExportRequest) -> str:
     return (
         f'Your download request for "{name}" was not released: '
         f"{deny_reason_message(record.deny_reason)}."
+        f"{reviewer_note_text((record.deny_note or '')[:200])}"
     )
 
 

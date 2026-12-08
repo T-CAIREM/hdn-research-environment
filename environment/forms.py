@@ -459,7 +459,7 @@ class UpdateWorkspaceBillingAccountForm(forms.Form):
 
 class ExportReleaseForm(forms.Form):
     note = forms.CharField(
-        label="Note (optional)",
+        label="Internal note (staff only, optional)",
         required=False,
         max_length=1000,
         widget=forms.Textarea(attrs={"rows": 2, "class": "form-control"}),
@@ -478,8 +478,14 @@ class ExportDenyForm(forms.Form):
         ),
         widget=forms.Select(attrs={"class": "form-control"}),
     )
+    requester_note = forms.CharField(
+        label="Note to the requester (shown to them, optional)",
+        required=False,
+        max_length=1000,
+        widget=forms.Textarea(attrs={"rows": 2, "class": "form-control"}),
+    )
     note = forms.CharField(
-        label="Note (optional)",
+        label="Internal note (staff only, optional)",
         required=False,
         max_length=1000,
         widget=forms.Textarea(attrs={"rows": 2, "class": "form-control"}),

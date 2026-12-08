@@ -60,6 +60,12 @@
             {% if item.deny_text %}
               <br><small>Reason: {{ item.deny_text }}</small>
             {% endif %}
+            {% if item.record.state == "denied" and item.record.deny_note %}
+              <br><small>Reviewer's note: {{ item.record.deny_note }}</small>
+            {% endif %}
+            {% if item.record.state == "released" and item.record.link_window_ends_at %}
+              <br><small class="text-muted">Get the link by {{ item.record.link_window_ends_at|date:"j M Y" }}</small>
+            {% endif %}
             {% if item.guidance == "r_training_data" %}
               <details>
                 <summary><small>How to remove the data from an R model</small></summary>
@@ -79,6 +85,7 @@
       {% endfor %}
       </tbody>
     </table>
+    {% if requests|length >= 200 %}<p class="text-muted">Only the latest 200 requests are shown.</p>{% endif %}
   {% endif %}
   <a href="{% url 'research_environments' %}" class="btn btn-secondary mt-2">Back to Environments</a>
 </div>
