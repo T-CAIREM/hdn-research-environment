@@ -1920,6 +1920,7 @@ EXPORT_REFUSAL_CODES = (
     "content_refused",
     "too_large",
     "quota_exceeded",
+    "export_busy",
     "export_unavailable",
 )
 
@@ -2075,7 +2076,15 @@ def export_refusal_message(
         return (
             f"You have reached the download limit for now.{wait or ' Try again later.'}"
         )
-    if is_export_preparing(code, retry_after_seconds):
+    if code == "export_busy":
+        # No validation slot was free; asking again is safe.
+        wait = (
+            f" ({_wait_text(retry_after_seconds)})"
+            if isinstance(retry_after_seconds, int) and retry_after_seconds > 0
+            else ""
+        )
+        return f"Exports are busy right now; try again in a moment{wait}."
+    if is_export_retryable(code, retry_after_seconds):
         # The API is still preparing this file; asking again is safe.
         return (
             "The file is being prepared for download. Try again in a moment "
@@ -2152,10 +2161,13 @@ def request_shared_bucket_export(
     if code not in EXPORT_REFUSAL_CODES:
         code = "export_unavailable"
     retry_after = data.get("retry_after_seconds")
+    if not isinstance(retry_after, int):
+        retry_after = _retry_after_header(response)
     status = response.status_code if 400 <= response.status_code < 600 else 502
-    if is_export_preparing(code, retry_after):
+    if is_export_retryable(code, retry_after):
         logger.info(
-            "Shared bucket download still being prepared: export_id=%s bucket=%s",
+            "Shared bucket download to be tried again: code=%s export_id=%s bucket=%s",
+            code,
             data.get("export_id"),
             bucket_name,
         )
@@ -2191,9 +2203,21 @@ def parse_export_request(full_path, generation) -> Tuple[Optional[str], Optional
     return full_path, generation
 
 
-def is_export_preparing(code, retry_after_seconds) -> bool:
-    """Whether an answer means "busy, ask again" rather than a refusal: the
-    API is still preparing this file (export_unavailable with a wait)."""
+def _retry_after_header(response) -> Optional[int]:
+    """The Retry-After header in seconds, when the response carries one."""
+    try:
+        value = int(response.headers.get("Retry-After"))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def is_export_retryable(code, retry_after_seconds) -> bool:
+    """Whether an answer means "try again" rather than a refusal: exports are
+    busy (export_busy), or the API is still preparing this file
+    (export_unavailable with a wait)."""
+    if code == "export_busy":
+        return True
     return (
         code == "export_unavailable"
         and isinstance(retry_after_seconds, int)
@@ -2204,8 +2228,8 @@ def is_export_preparing(code, retry_after_seconds) -> bool:
 def export_result_payload(result) -> Tuple[dict, int]:
     """JSON body and HTTP status for a view to return.
 
-    A busy answer carries "preparing": true, so the page shows it as a
-    notice to try again, not as a refusal.
+    A "try again" answer carries "retry": true, so the page shows it as a
+    notice, not as a refusal.
     """
     if isinstance(result, ExportLink):
         return {
@@ -2223,6 +2247,6 @@ def export_result_payload(result) -> Tuple[dict, int]:
     }
     if result.retry_after_seconds is not None:
         payload["retry_after_seconds"] = result.retry_after_seconds
-    if is_export_preparing(result.code, result.retry_after_seconds):
-        payload["preparing"] = True
+    if is_export_retryable(result.code, result.retry_after_seconds):
+        payload["retry"] = True
     return payload, result.status

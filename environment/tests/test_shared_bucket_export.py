@@ -259,6 +259,7 @@ class RequestSharedBucketExportTestCase(TestCase):
             ("content_refused", 422),
             ("too_large", 413),
             ("quota_exceeded", 429),
+            ("export_busy", 503),
             ("export_unavailable", 503),
         ):
             mock_export.return_value = api_response(
@@ -317,7 +318,7 @@ class RequestSharedBucketExportTestCase(TestCase):
         self.assertEqual(result.status, 503)
         self.assertIn("not available right now", result.message)
         self.assertIsNone(result.retry_after_seconds)
-        self.assertNotIn("preparing", export_result_payload(result)[0])
+        self.assertNotIn("retry", export_result_payload(result)[0])
 
     @patch("environment.api.export_shared_bucket_file")
     def test_file_still_being_prepared(self, mock_export):
@@ -342,7 +343,7 @@ class RequestSharedBucketExportTestCase(TestCase):
         self.assertEqual(status, 503)
         self.assertEqual(payload["retry_after_seconds"], 30)
         self.assertEqual(payload["export_id"], "e")
-        self.assertIs(payload["preparing"], True)
+        self.assertIs(payload["retry"], True)
         # Logged as a wait, not as a refusal.
         self.assertTrue(all("INFO" in line for line in logs.output))
         self.assertNotIn("refused", "\n".join(logs.output))
@@ -358,7 +359,60 @@ class RequestSharedBucketExportTestCase(TestCase):
         self.assertEqual(result.retry_after_seconds, 60)
         self.assertIn("being prepared", result.message)
         self.assertIn("about a minute", result.message)
-        self.assertIs(export_result_payload(result)[0]["preparing"], True)
+        self.assertIs(export_result_payload(result)[0]["retry"], True)
+
+    @patch("environment.api.export_shared_bucket_file")
+    def test_busy_answer_is_a_notice_to_try_again(self, mock_export):
+        mock_export.return_value = api_response(
+            503,
+            {
+                "error": "export_busy",
+                "message": "x",
+                "export_id": "e",
+                "retry_after_seconds": 5,
+            },
+        )
+        with self.assertLogs("environment.services", level="INFO") as logs:
+            result = request_shared_bucket_export(BUCKET, "model.pt", self.user)
+        self.assertEqual(result.code, "export_busy")
+        self.assertEqual(
+            result.message,
+            "Exports are busy right now; try again in a moment (about 5 seconds).",
+        )
+        payload, status = export_result_payload(result)
+        self.assertEqual(status, 503)
+        self.assertIs(payload["retry"], True)
+        self.assertEqual(payload["retry_after_seconds"], 5)
+        self.assertTrue(all("INFO" in line for line in logs.output))
+        self.assertNotIn("refused", "\n".join(logs.output))
+
+    @patch("environment.api.export_shared_bucket_file")
+    def test_busy_answer_without_a_wait(self, mock_export):
+        response = api_response(503, {"error": "export_busy", "export_id": "e"})
+        response.headers = {}
+        mock_export.return_value = response
+        result = request_shared_bucket_export(BUCKET, "model.pt", self.user)
+        self.assertEqual(result.code, "export_busy")
+        self.assertEqual(
+            result.message, "Exports are busy right now; try again in a moment."
+        )
+        payload, _status = export_result_payload(result)
+        self.assertIs(payload["retry"], True)
+        self.assertNotIn("retry_after_seconds", payload)
+
+    @patch("environment.api.export_shared_bucket_file")
+    def test_busy_wait_read_from_the_retry_after_header(self, mock_export):
+        response = api_response(503, {"error": "export_busy", "export_id": "e"})
+        response.headers = {"Retry-After": "7"}
+        mock_export.return_value = response
+        result = request_shared_bucket_export(BUCKET, "model.pt", self.user)
+        self.assertEqual(result.retry_after_seconds, 7)
+        self.assertIn("about 7 seconds", result.message)
+
+    def test_refusals_are_not_marked_for_retry(self):
+        for code in ("content_refused", "quota_exceeded", "export_unavailable"):
+            refusal = ExportRefusal(code=code, message="m", status=422)
+            self.assertNotIn("retry", export_result_payload(refusal)[0], code)
 
 
 @skipIf(
@@ -397,7 +451,7 @@ class ExportViewsTestCase(TestCase):
         )
 
     @patch("environment.api.export_shared_bucket_file")
-    def test_html_busy_answer_is_marked_as_preparing(self, mock_export):
+    def test_html_preparing_answer_is_marked_for_retry(self, mock_export):
         mock_export.return_value = api_response(
             503,
             {
@@ -411,7 +465,7 @@ class ExportViewsTestCase(TestCase):
             self.html_url, {"full_path": "model.pt", "generation": "5"}
         )
         self.assertEqual(response.status_code, 503)
-        self.assertIs(response.json()["preparing"], True)
+        self.assertIs(response.json()["retry"], True)
         self.assertIn("Try again in a moment", response.json()["message"])
 
     @patch("environment.services.request_shared_bucket_export")
@@ -459,6 +513,29 @@ class ExportViewsTestCase(TestCase):
         )
         self.assertEqual(response.status_code, 403)
         mock_export.assert_not_called()
+
+    @patch("environment.api.export_shared_bucket_file")
+    def test_busy_answer_in_html_and_json_views(self, mock_export):
+        mock_export.return_value = api_response(
+            503,
+            {
+                "error": "export_busy",
+                "message": "x",
+                "export_id": "e",
+                "retry_after_seconds": 5,
+            },
+        )
+        html = self.client.post(self.html_url, {"full_path": "m.pt", "generation": "3"})
+        json_answer = self.client.post(
+            self.json_url,
+            data=json.dumps({"full_path": "m.pt", "generation": 3}),
+            content_type="application/json",
+        )
+        for response in (html, json_answer):
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual(response.json()["error"], "export_busy")
+            self.assertIs(response.json()["retry"], True)
+            self.assertIn("Exports are busy right now", response.json()["message"])
 
     @patch("environment.services.request_shared_bucket_export")
     def test_json_view_exports_as_session_user(self, mock_export):
