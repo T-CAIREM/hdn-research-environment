@@ -854,9 +854,22 @@ class DeleteSharedBucketTestCase(TestCase):
 
         mock_delete_bucket.assert_called_once_with(
             bucket_name="abc-bucket",
+            user_email=None,
         )
 
         self.assertIs(result, mock_response)
+
+    @patch("environment.api.delete_shared_bucket")
+    def test_sends_acting_user_email(self, mock_delete_bucket):
+        user = Mock()
+        user.cloud_identity.email = "owner@example.com"
+
+        delete_shared_bucket(bucket_name="abc-bucket", user=user)
+
+        mock_delete_bucket.assert_called_once_with(
+            bucket_name="abc-bucket",
+            user_email="owner@example.com",
+        )
 
 
 class CheckCollaboratorProjectAccessTestCase(TestCase):

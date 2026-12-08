@@ -272,8 +272,10 @@ def create_shared_bucket(
 
 
 @api_request
-def delete_shared_bucket(bucket_name: str) -> Request:
+def delete_shared_bucket(bucket_name: str, user_email: Optional[str] = None) -> Request:
     json = {"bucket_name": bucket_name}
+    if user_email:
+        json["user_email"] = user_email
     return Request("DELETE", url="/sharing/bucket/delete", json=json)
 
 
