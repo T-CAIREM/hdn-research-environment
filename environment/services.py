@@ -99,6 +99,7 @@ from environment.models import (
     Workflow,
 )
 from environment.utilities import (
+    _handle_api_error,
     inner_join_iterators,
     left_join_iterators,
     validated_json,
@@ -272,7 +273,7 @@ def is_workbench_notification(
     workspace_project_id: str,
     service_account_name: str,
     notification_id,
-    user: Optional[User] = None,
+    user: User,
 ) -> bool:
     """Whether the notification belongs to this workbench."""
     return any(
@@ -1191,13 +1192,11 @@ def get_workspaces_list(user: User) -> Iterable[ResearchWorkspace]:
         "workspace_project_id": workspace_project_id,
     },
 )
-def list_quotas_data(
-    workspace_project_id: str, user: Optional[User] = None
-) -> Iterable[QuotaInfo]:
+def list_quotas_data(workspace_project_id: str, user: User) -> Iterable[QuotaInfo]:
     """The workspace's quotas; with `user`, the API checks that user owns it."""
     response = api.list_quotas_data(
         workspace_project_id,
-        user_email=user.cloud_identity.email if user is not None else None,
+        user_email=user.cloud_identity.email,
     )
     data = validated_json(response, expect=dict)
     return deserialize_quotas(data)
@@ -1393,9 +1392,9 @@ def renew_environment_certificate(
         workbench_resource_id=workbench_resource_id,
     )
     if not response.ok:
-        error_message = response.json()["error"]
-        logger.error(f"RenewEnvironmentCertificateFailed: {error_message}")
-        raise RenewEnvironmentCertificateFailed(error_message)
+        _handle_api_error(
+            response, "Certificate Renewal", RenewEnvironmentCertificateFailed
+        )
 
     persist_workflow(user=user, workflow_id=response.json()["workflow_id"])
 
@@ -1432,10 +1431,10 @@ def create_shared_bucket(
     DeleteSharedBucketFailed,
     lambda bucket_name, user=None: {"bucket_name": bucket_name},
 )
-def delete_shared_bucket(bucket_name: str, user: Optional[User] = None):
+def delete_shared_bucket(bucket_name: str, user: User):
     response = api.delete_shared_bucket(
         bucket_name=bucket_name,
-        user_email=user.cloud_identity.email if user is not None else None,
+        user_email=user.cloud_identity.email,
     )
     return response
 
@@ -1505,11 +1504,11 @@ def get_owned_shares_of_bucket(owner: User, shared_bucket_name: str):
         "execution_resource_name": execution_resource_name
     },
 )
-def get_execution(execution_resource_name, user: Optional[User] = None) -> ApiWorkflow:
+def get_execution(execution_resource_name, user: User) -> ApiWorkflow:
     """A workflow's state; with `user`, the API checks it was started for them."""
     response = api.get_workflow(
         execution_resource_name,
-        user_email=user.cloud_identity.email if user is not None else None,
+        user_email=user.cloud_identity.email,
     )
     data = validated_json(response)
     if data:
@@ -1775,11 +1774,50 @@ BILLING_CHANGE_MESSAGES = {
     "ownership_check_unavailable": (
         "The billing account could not be changed right now. Please try again later."
     ),
+    "billing_changed": (
+        "The workspace's billing account has just changed; refresh and try again."
+    ),
+    "acting_user_required": (
+        "The billing account could not be changed. Please contact support."
+    ),
 }
+
+# What the user is told when the workbench API refuses an action on a
+# workspace or workbench, by the API's error code.
+API_REFUSAL_MESSAGES = {
+    "not_authorized": "Only the owner of this workspace can do this.",
+    "not_found": "This workspace or workbench no longer exists. Refresh the page.",
+    "ownership_check_unavailable": (
+        "The owner of this workspace could not be checked right now. "
+        "Please try again in a few minutes."
+    ),
+    "acting_user_required": "The request could not be completed. Please contact support.",
+    "billing_changed": (
+        "The workspace's billing account has just changed; refresh and try again."
+    ),
+}
+API_REFUSAL_FALLBACK = "The request failed. Please try again."
+
+
+def api_refusal_message(error: Exception) -> str:
+    """The text to show for an action the workbench API did not carry out."""
+    code = getattr(error, "api_error", None)
+    if code in API_REFUSAL_MESSAGES:
+        return API_REFUSAL_MESSAGES[code]
+    if getattr(error, "api_status", None) is None and str(error):
+        # Raised by the portal itself, with a message for the user.
+        return str(error)
+    return API_REFUSAL_FALLBACK
+
+
+def api_refusal_status(error: Exception) -> int:
+    """The HTTP status to answer with for that action."""
+    status = getattr(error, "api_status", None)
+    return status if isinstance(status, int) and 400 <= status < 600 else 502
 
 
 def update_workspace_billing_account(
-    workspace_project_id: str, billing_account_id: str, user: Optional[User] = None
+    workspace_project_id: str, billing_account_id: str, user: User
 ):
     """Set the workspace's billing account.
 
@@ -1795,7 +1833,7 @@ def update_workspace_billing_account(
         response = api.update_workspace_billing_account(
             workspace_project_id,
             billing_account_id,
-            user_email=user.cloud_identity.email if user is not None else None,
+            user_email=user.cloud_identity.email,
         )
     except requests.exceptions.RequestException as error:
         logger.warning(
@@ -1821,6 +1859,8 @@ def update_workspace_billing_account(
     status_code = {
         "not_authorized": 403,
         "not_found": 404,
+        "billing_changed": 409,
+        "acting_user_required": 400,
         "ownership_check_unavailable": 503,
     }.get(code, 502)
     logger.warning(
@@ -1832,15 +1872,15 @@ def update_workspace_billing_account(
     raise UpdateWorkspaceBillingAccountFailed(message, status_code=status_code)
 
 
-def _acting_email(user: Optional[User]) -> Optional[str]:
-    """The cloud identity email the API checks ownership against, if any."""
-    return user.cloud_identity.email if user is not None else None
+def _acting_email(user: User) -> str:
+    """The cloud identity email the API checks ownership against."""
+    return user.cloud_identity.email
 
 
 def get_workbench_collaborators(
     workspace_project_id: str,
     service_account_name: str,
-    user: Optional[User] = None,
+    user: User,
 ) -> list:
     """The workbench's collaborators. Raises WorkbenchCollaborationUnavailable
     when the API does not answer with the list."""
@@ -1887,7 +1927,7 @@ def add_workbench_collaborator(
     workspace_project_id: str,
     service_account_name: str,
     collaborator_email: str,
-    user: Optional[User] = None,
+    user: User,
 ):
     """With `user`, the API checks that user owns the workspace."""
     response = api.add_workbench_collaborators(
@@ -1912,7 +1952,7 @@ def remove_workbench_collaborator(
     workspace_project_id: str,
     service_account_name: str,
     collaborator_email: str,
-    user: Optional[User] = None,
+    user: User,
 ):
     """With `user`, the API checks that user owns the workspace, or that the
     user is removing themselves."""
@@ -1928,7 +1968,7 @@ def remove_workbench_collaborator(
 def get_workbench_notifications(
     workspace_project_id: str,
     service_account_name: str,
-    user: Optional[User] = None,
+    user: User,
 ) -> list:
     """The workbench's notifications. Raises WorkbenchCollaborationUnavailable
     when the API does not answer with the list."""
@@ -1943,9 +1983,7 @@ def get_workbench_notifications(
     )
 
 
-def mark_notification_as_viewed(
-    notification_id: int, user: Optional[User] = None
-) -> bool:
+def mark_notification_as_viewed(notification_id: int, user: User) -> bool:
     response = api.mark_notification_as_viewed(
         notification_id=notification_id, user_email=_acting_email(user)
     )
@@ -1971,7 +2009,7 @@ def mark_notification_as_viewed(
 def clear_all_notifications(
     workspace_project_id: str,
     service_account_name: str,
-    user: Optional[User] = None,
+    user: User,
 ) -> bool:
     response = api.clear_all_notifications(
         workspace_project_id=workspace_project_id,
@@ -2044,6 +2082,7 @@ EXPORT_REFUSAL_CODES = (
     "too_large",
     "not_checkable",
     "quota_exceeded",
+    "validation_failures_exceeded",
     "export_busy",
     "export_unavailable",
 )
@@ -2160,6 +2199,42 @@ def _wait_text(seconds: int) -> str:
     return "about a minute" if minutes == 1 else f"about {minutes} minutes"
 
 
+# What a refusal's detail means for the user, by the detail's opening words.
+# The API may include a detail with content_refused and not_checkable; a
+# detail it does not send, or one not listed here, leaves the code's message.
+R_MODEL_DATA_MESSAGE = (
+    "This R object keeps data inside it. Fitted R models commonly keep their "
+    'training data; remove it before saving (see "R models" in the help above).'
+)
+EXPORT_DETAIL_MESSAGES = (
+    (
+        "too much text in the file",
+        "This file carries more text than a model file of this type normally does.",
+    ),
+    ("rows of values found in the text", "This file contains rows of data."),
+    ("text found in the payload", "This file's weights contain text."),
+    ("text found in the array data", "This file's weights contain text."),
+    ("holds a data.frame", R_MODEL_DATA_MESSAGE),
+    ("holds a tbl_df", R_MODEL_DATA_MESSAGE),
+    ("holds a tbl", R_MODEL_DATA_MESSAGE),
+    ("holds a data.table", R_MODEL_DATA_MESSAGE),
+    ("holds a data frame", R_MODEL_DATA_MESSAGE),
+    ("a list of equal-length vectors", R_MODEL_DATA_MESSAGE),
+    ("top-level object has no class attribute", "Save the fitted model object itself."),
+    ("holds a table-shaped array", "Save the model alone, without training data."),
+)
+
+
+def export_detail_message(detail) -> Optional[str]:
+    """The text for a refusal detail the API sent, if it is a known one."""
+    if not isinstance(detail, str):
+        return None
+    for opening, message in EXPORT_DETAIL_MESSAGES:
+        if detail.startswith(opening):
+            return message
+    return None
+
+
 def export_refusal_message(
     code: str,
     export_settings: Optional[ExportSettings] = None,
@@ -2188,7 +2263,8 @@ def export_refusal_message(
     if code == "content_refused":
         return (
             "This file looks like data rather than a trained model, so it cannot "
-            "be downloaded."
+            "be downloaded. A fitted R model that keeps its training data is "
+            'refused too; see "R models" in the help above.'
         )
     if code == "not_checkable":
         return (
@@ -2205,6 +2281,13 @@ def export_refusal_message(
         return (
             f"You have reached the download limit for now.{wait or ' Try again later.'}"
         )
+    if code == "validation_failures_exceeded":
+        wait = (
+            f" Try again in {_wait_text(retry_after_seconds)}."
+            if isinstance(retry_after_seconds, int) and retry_after_seconds > 0
+            else ""
+        )
+        return f"Too many of your files could not be checked; try again later.{wait}"
     if code == "export_busy":
         # No validation slot was free; asking again is safe.
         wait = (
@@ -2308,9 +2391,12 @@ def request_shared_bucket_export(
             data.get("export_id"),
             bucket_name,
         )
+    message = export_refusal_message(code, retry_after_seconds=retry_after)
+    if code in ("content_refused", "not_checkable"):
+        message = export_detail_message(data.get("detail")) or message
     return ExportRefusal(
         code=code,
-        message=export_refusal_message(code, retry_after_seconds=retry_after),
+        message=message,
         export_id=data.get("export_id"),
         retry_after_seconds=retry_after if isinstance(retry_after, int) else None,
         status=status,

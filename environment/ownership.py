@@ -24,7 +24,21 @@ from environment.entities import (
     SharedWorkspace,
     WorkspaceStatus,
 )
-from environment.exceptions import GetAvailableEnvironmentsFailed
+from environment.exceptions import (
+    AddWorkbenchCollaboratorFailed,
+    ChangeEnvironmentInstanceTypeFailed,
+    CreateSharedBucketFailed,
+    DeleteEnvironmentFailed,
+    DeleteSharedBucketFailed,
+    DeleteWorkspaceFailed,
+    EnvironmentCreationFailed,
+    GetAvailableEnvironmentsFailed,
+    GetWorkflowFailed,
+    RemoveWorkbenchCollaboratorFailed,
+    RenewEnvironmentCertificateFailed,
+    StartEnvironmentFailed,
+    StopEnvironmentFailed,
+)
 from environment.models import Workflow
 
 logger = logging.getLogger(__name__)
@@ -232,9 +246,30 @@ def json_body(request) -> dict:
     return body if isinstance(body, dict) else {}
 
 
+# An action on a workspace or workbench that the workbench API did not carry
+# out (it refused, e.g. 403 not_authorized, 404 not_found, 503
+# ownership_check_unavailable, or the request failed).
+ACTION_FAILURES = (
+    AddWorkbenchCollaboratorFailed,
+    ChangeEnvironmentInstanceTypeFailed,
+    CreateSharedBucketFailed,
+    DeleteEnvironmentFailed,
+    DeleteSharedBucketFailed,
+    DeleteWorkspaceFailed,
+    EnvironmentCreationFailed,
+    GetWorkflowFailed,
+    RemoveWorkbenchCollaboratorFailed,
+    RenewEnvironmentCertificateFailed,
+    StartEnvironmentFailed,
+    StopEnvironmentFailed,
+)
+
+
 def json_target_errors(view):
-    """Answer an unresolved target with a JSON 404, and lists that could not be
-    loaded with a JSON 503, for views called from scripts."""
+    """For views called from scripts: answer an unresolved target with a JSON
+    404, lists that could not be loaded with a JSON 503, and an action the
+    workbench API did not carry out with the API's status and a message for
+    the user."""
 
     @wraps(view)
     def wrapped_view(request, *args, **kwargs):
@@ -245,5 +280,10 @@ def json_target_errors(view):
         except OwnershipListsUnavailable:
             logger.exception("Could not load the lists needed to resolve a target")
             return JsonResponse({"error": LISTS_UNAVAILABLE_MESSAGE}, status=503)
+        except ACTION_FAILURES as error:
+            return JsonResponse(
+                {"error": services.api_refusal_message(error)},
+                status=services.api_refusal_status(error),
+            )
 
     return wrapped_view

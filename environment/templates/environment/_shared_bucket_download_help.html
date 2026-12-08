@@ -23,6 +23,16 @@
         <li>If a download is refused, the message gives the reason and a reference you can quote to support.</li>
       </ul>
     </details>
+    <details id="download-help-r-models">
+      <summary>R models</summary>
+      <p class="mb-1 mt-1">
+        Fitted R models commonly keep their training data and are then refused. Remove it before saving, for example:
+      </p>
+<pre class="mb-0"><code>fit$model &lt;- NULL; fit$data &lt;- NULL; fit$y &lt;- NULL
+fit$residuals &lt;- NULL; fit$fitted.values &lt;- NULL; fit$effects &lt;- NULL; fit$qr$qr &lt;- NULL
+saveRDS(fit, "model.rds")
+# or: fit &lt;- butcher::butcher(fit)</code></pre>
+    </details>
   {% else %}
     <p class="mb-0">Downloading files from shared buckets is not available right now.</p>
   {% endif %}

@@ -390,10 +390,9 @@ def create_research_environment(request, workspace_id):
                         "Workbench creation has been started - it takes between 3 and 10 minutes based on the selected configuration.",
                     )
                     return redirect("research_environments")
-                except (
-                    EnvironmentCreationFailed,
-                    services.PublishedProjectAccessFailed,
-                ) as e:
+                except EnvironmentCreationFailed as e:
+                    messages.error(request, services.api_refusal_message(e))
+                except services.PublishedProjectAccessFailed as e:
                     messages.error(request, str(e))
             else:
                 messages.error(
@@ -478,7 +477,7 @@ def create_shared_bucket(request, workspace_id):
                 # Capture bucket creation failure and add as message
                 messages.error(
                     request,
-                    f"Failed to create shared bucket. Please contact {get_support_email()} for assistance. Error: {str(e)}",
+                    f"Failed to create shared bucket. Please contact {get_support_email()} for assistance. Error: {services.api_refusal_message(e)}",
                 )
     else:
         form = CreateSharedBucketForm(
@@ -810,17 +809,14 @@ def change_environment_machine_type(request):
     workbench = ownership.workbench(
         request, data.get("gcp_project_id"), instance_name=data.get("instance_name")
     )
-    try:
-        services.change_environment_machine_type(
-            user=request.user,
-            workspace_project_id=workbench.workspace_name,
-            machine_type=data.get("machine_type"),
-            workbench_type=workbench.type.value,
-            workbench_resource_id=workbench.gcp_identifier,
-        )
-        return JsonResponse({})
-    except ChangeEnvironmentInstanceTypeFailed as e:
-        return JsonResponse({"error": str(e)}, status=500)
+    services.change_environment_machine_type(
+        user=request.user,
+        workspace_project_id=workbench.workspace_name,
+        machine_type=data.get("machine_type"),
+        workbench_type=workbench.type.value,
+        workbench_resource_id=workbench.gcp_identifier,
+    )
+    return JsonResponse({})
 
 
 @require_DELETE
@@ -850,15 +846,12 @@ def renew_environment_certificate(request):
     workbench = ownership.workbench(
         request, data.get("gcp_project_id"), instance_name=data.get("instance_name")
     )
-    try:
-        services.renew_environment_certificate(
-            user=request.user,
-            workspace_project_id=workbench.workspace_name,
-            workbench_resource_id=workbench.gcp_identifier,
-        )
-        return JsonResponse({})
-    except RenewEnvironmentCertificateFailed as e:
-        return JsonResponse({"error": str(e)}, status=500)
+    services.renew_environment_certificate(
+        user=request.user,
+        workspace_project_id=workbench.workspace_name,
+        workbench_resource_id=workbench.gcp_identifier,
+    )
+    return JsonResponse({})
 
 
 @login_required
@@ -1026,6 +1019,7 @@ def delete_shared_workspace(request):
 @require_DELETE
 @login_required
 @cloud_identity_required
+@ownership.json_target_errors
 def delete_shared_bucket(request):
     data = json.loads(request.body)
     bucket_name = data.get("bucket_name")

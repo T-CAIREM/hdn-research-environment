@@ -405,17 +405,14 @@ def change_environment_machine_type(request):
     workbench = ownership.workbench(
         request, data.get("gcp_project_id"), instance_name=data.get("instance_name")
     )
-    try:
-        services.change_environment_machine_type(
-            user=request.user,
-            workspace_project_id=workbench.workspace_name,
-            machine_type=data.get("machine_type"),
-            workbench_type=workbench.type.value,
-            workbench_resource_id=workbench.gcp_identifier,
-        )
-        return HttpResponse(status=202)
-    except ChangeEnvironmentInstanceTypeFailed as e:
-        return JsonResponse({"error": str(e)}, status=500)
+    services.change_environment_machine_type(
+        user=request.user,
+        workspace_project_id=workbench.workspace_name,
+        machine_type=data.get("machine_type"),
+        workbench_type=workbench.type.value,
+        workbench_resource_id=workbench.gcp_identifier,
+    )
+    return HttpResponse(status=202)
 
 
 @require_POST
@@ -451,6 +448,7 @@ def create_shared_bucket(request, workspace_id):
 @login_required
 @cloud_identity_required
 @session_user_only
+@ownership.json_target_errors
 def delete_shared_bucket(request):
     data = json.loads(request.body)
     bucket_name = data.get("bucket_name")
