@@ -140,7 +140,12 @@ class GetMonitoringDatasetsFailed(Exception):
 
 
 class UpdateWorkspaceBillingAccountFailed(Exception):
-    pass
+    """A billing change the API did not make. The message is for the user;
+    status_code is the HTTP status a JSON view answers with."""
+
+    def __init__(self, message="", status_code=502):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class RemoveWorkbenchCollaboratorFailed(Exception):

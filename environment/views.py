@@ -36,6 +36,7 @@ from environment.exceptions import (
     InvitationNotAvailable,
     InvitedUserIsAccountOwner,
     RenewEnvironmentCertificateFailed,
+    UpdateWorkspaceBillingAccountFailed,
 )
 
 from environment.forms import (
@@ -1383,11 +1384,15 @@ def update_workspace_billing_account(
             billing_accounts_list=billing_accounts_list,
         )
         if form.is_valid():
-            services.update_workspace_billing_account(
-                form.cleaned_data["workspace_project_id"],
-                form.cleaned_data["billing_account_id"],
-                user=ownership.billing_check_user(request, billable),
-            )
+            try:
+                services.update_workspace_billing_account(
+                    form.cleaned_data["workspace_project_id"],
+                    form.cleaned_data["billing_account_id"],
+                    user=ownership.billing_check_user(request, billable),
+                )
+            except UpdateWorkspaceBillingAccountFailed as error:
+                messages.error(request, str(error))
+                return redirect("research_environments")
             messages.success(
                 request,
                 f"Billing account updated for workspace {workspace_project_id}",

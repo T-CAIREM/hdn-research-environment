@@ -8,6 +8,7 @@ from environment.exceptions import (
     GetBillingAccountsListFailed,
     InvitationNotAvailable,
     InvitedUserIsAccountOwner,
+    UpdateWorkspaceBillingAccountFailed,
 )
 from environment.models import VMInstance, GPUAccelerator, BucketSharingInvite
 import json
@@ -774,12 +775,18 @@ def update_workspace_billing_account(request):
         workspace_project_id=workspace.gcp_project_id,
         billing_accounts_list=billing_accounts_list,
     )
-    if form.is_valid():
+    if not form.is_valid():
+        return JsonResponse(
+            {"error": "Choose one of your billing accounts."}, status=400
+        )
+    try:
         services.update_workspace_billing_account(
             form.cleaned_data["workspace_project_id"],
             form.cleaned_data["billing_account_id"],
             user=ownership.billing_check_user(request, workspace),
         )
+    except UpdateWorkspaceBillingAccountFailed as error:
+        return JsonResponse({"error": str(error)}, status=error.status_code)
     return HttpResponse(status=200)
 
 

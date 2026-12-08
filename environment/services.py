@@ -1728,25 +1728,67 @@ def get_datasets_monitoring_data() -> Iterable[DatasetsMonitoringEntry]:
     return deserialize_datasets_monitoring_data(data)
 
 
-@handle_api_error(
-    "Workspace Billing Account Update",
-    UpdateWorkspaceBillingAccountFailed,
-    lambda workspace_project_id, billing_account_id, user=None: {
-        "workspace_project_id": workspace_project_id,
-        "billing_account_id": billing_account_id,
-    },
-)
+BILLING_CHANGE_MESSAGES = {
+    "not_authorized": "You cannot change the billing account of this workspace.",
+    "not_found": "This workspace was not found.",
+    "ownership_check_unavailable": (
+        "The billing account could not be changed right now. Please try again later."
+    ),
+}
+
+
 def update_workspace_billing_account(
     workspace_project_id: str, billing_account_id: str, user: Optional[User] = None
 ):
-    """With `user`, the API checks that user owns the workspace and holds a
-    role on the billing account."""
-    response = api.update_workspace_billing_account(
-        workspace_project_id,
-        billing_account_id,
-        user_email=user.cloud_identity.email if user is not None else None,
+    """Set the workspace's billing account.
+
+    With `user`, the API checks that the user owns the workspace, or is a
+    recorded collaborator connecting a billing account to a research
+    workspace that has none, and holds a role on the billing account.
+    Raises UpdateWorkspaceBillingAccountFailed with a message for the user
+    and the status to answer with: 403 not_authorized (the API's own
+    message), 404 not_found, 503 ownership_check_unavailable or a failed
+    request.
+    """
+    try:
+        response = api.update_workspace_billing_account(
+            workspace_project_id,
+            billing_account_id,
+            user_email=user.cloud_identity.email if user is not None else None,
+        )
+    except requests.exceptions.RequestException as error:
+        logger.warning(
+            "Workspace billing change failed: workspace=%s", workspace_project_id
+        )
+        raise UpdateWorkspaceBillingAccountFailed(
+            BILLING_CHANGE_MESSAGES["ownership_check_unavailable"], status_code=503
+        ) from error
+    if response.ok:
+        return response
+
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+    data = data if isinstance(data, dict) else {}
+    code = data.get("error")
+    message = BILLING_CHANGE_MESSAGES.get(
+        code, BILLING_CHANGE_MESSAGES["ownership_check_unavailable"]
     )
-    return response
+    if code == "not_authorized" and isinstance(data.get("message"), str):
+        message = data["message"] or message
+    status_code = {
+        "not_authorized": 403,
+        "not_found": 404,
+        "ownership_check_unavailable": 503,
+    }.get(code, 502)
+    logger.warning(
+        "Workspace billing change refused: status=%s code=%s workspace=%s",
+        response.status_code,
+        code,
+        workspace_project_id,
+    )
+    raise UpdateWorkspaceBillingAccountFailed(message, status_code=status_code)
 
 
 def _acting_email(user: Optional[User]) -> Optional[str]:

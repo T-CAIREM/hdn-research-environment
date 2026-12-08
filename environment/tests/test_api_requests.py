@@ -424,10 +424,9 @@ class ApiRequestShapesTestCase(TestCase):
             ("DELETE", "/workbench/notifications", {}, {**target, "user_email": EMAIL}),
         )
 
-    def test_member_connecting_billing_is_checked_by_the_portal(self):
-        """The API accepts a named user only as the workspace owner, so a member
-        connecting billing to a workspace without one is not named; the portal
-        has checked that the workspace is listed for them and has none."""
+    def test_member_connecting_billing_is_named(self):
+        """A member connecting a billing account to a research workspace that
+        has none is named, as the owner is; the API checks both cases."""
         self.workspaces.append(
             make_workspace(
                 gcp_project_id="workspace-no-billing", is_owner=False, billing=None
@@ -449,6 +448,7 @@ class ApiRequestShapesTestCase(TestCase):
                 {
                     "workspace_project_id": "workspace-no-billing",
                     "billing_account_id": "billing-own",
+                    "user_email": EMAIL,
                 },
             ),
         )
