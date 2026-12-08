@@ -102,6 +102,11 @@ class InvitedUserIsAccountOwner(Exception):
     pass
 
 
+class InvitationNotAvailable(Exception):
+    """The invitation does not exist, was revoked, was accepted by someone
+    else, or was sent to an address that is not the user's."""
+
+
 class CreateCloudGroupFailed(Exception):
     pass
 

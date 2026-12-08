@@ -1,10 +1,12 @@
 import logging
 import traceback
+import uuid
 from collections import defaultdict
 from typing import Any, Dict, Iterable, Optional, Tuple
 
 from django.apps import apps
 from django.contrib.sites.shortcuts import get_current_site
+from django.db import transaction
 from django.db.models import Model, Q
 from django.urls import NoReverseMatch, reverse
 
@@ -67,6 +69,7 @@ from environment.exceptions import (
     GetSimplifiedWorkspaceFailed,
     GetWorkflowFailed,
     IdentityProvisioningFailed,
+    InvitationNotAvailable,
     InvitedUserIsAccountOwner,
     ListGroupRolesFailed,
     RemoveRolesFromCloudGroupFailed,
@@ -340,30 +343,120 @@ def invite_user_to_shared_billing_account(
     return invite
 
 
+INVITATION_NOT_AVAILABLE_MESSAGE = (
+    "This invitation is not available to your account. It may have been "
+    "accepted or revoked, or sent to an email address that is not one of your "
+    "account's verified addresses."
+)
+
+
+def invitation_addresses(user: User) -> set:
+    """The addresses an invitation for this user can have been sent to.
+
+    Invitations are mailed to the address the owner typed. The user it is for
+    is the one who holds that address: one of the account's verified emails
+    (the primary email included) or the account's cloud identity email.
+    Compared without regard to case.
+    """
+    addresses = set()
+    get_emails = getattr(user, "get_emails", None)
+    if callable(get_emails):
+        addresses.update(get_emails())
+    elif getattr(user, "email", None):
+        addresses.add(user.email)
+    try:
+        addresses.add(user.cloud_identity.email)
+    except (CloudIdentity.DoesNotExist, AttributeError):
+        pass
+    return {address.strip().lower() for address in addresses if address}
+
+
+def _is_invitation_addressee(user: User, invite) -> bool:
+    address = (invite.user_contact_email or "").strip().lower()
+    return bool(address) and address in invitation_addresses(user)
+
+
+def _invitation_token(token) -> Optional[uuid.UUID]:
+    try:
+        return uuid.UUID(str(token))
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def get_sharing_invitation(model, user: User, token):
+    """The unrevoked invitation behind the token, if it is addressed to the
+    user and not accepted by anyone else; otherwise InvitationNotAvailable."""
+    return _available_invitation(model.objects.all(), user, token)
+
+
+def _available_invitation(queryset, user: User, token):
+    token = _invitation_token(token)
+    invite = (
+        queryset.select_related("owner").filter(token=token, is_revoked=False).first()
+        if token is not None
+        else None
+    )
+    if invite is None or not _is_invitation_addressee(user, invite):
+        raise InvitationNotAvailable()
+    if invite.user_id is not None and invite.user_id != user.pk:
+        raise InvitationNotAvailable()
+    return invite
+
+
 def consume_billing_account_sharing_token(
     user: User, token: str
 ) -> BillingAccountSharingInvite:
-    invite = BillingAccountSharingInvite.objects.get(token=token, is_revoked=False)
-    if invite.owner == user:
-        raise InvitedUserIsAccountOwner
-    invite.user = user
-    invite.save()
+    """Accept a billing account invitation for the user it was sent to.
 
+    The invitation row is locked while it is checked and claimed, so a token
+    is accepted once. Accepting it again as the same user changes nothing.
+    The share itself is queued by the invite's post_save signal.
+    """
+    with transaction.atomic():
+        invite = _available_invitation(
+            BillingAccountSharingInvite.objects.select_for_update(of=("self",)),
+            user,
+            token,
+        )
+        if invite.owner_id == user.pk:
+            raise InvitedUserIsAccountOwner
+        if invite.user_id == user.pk:
+            return invite
+        if invite.is_consumed:
+            raise InvitationNotAvailable()
+        invite.user = user
+        invite.save()
     return invite
 
 
 def consume_bucket_sharing_token(user: User, token: str) -> BucketSharingInvite:
-    invite = BucketSharingInvite.objects.get(token=token, is_revoked=False)
-    invite.user = user
-    share_bucket(
-        owner_email=invite.owner.cloud_identity.email,
-        user_email=invite.user.cloud_identity.email,
-        bucket_name=invite.shared_bucket_name,
-        workspace_project_id=invite.shared_workspace_name,
-        permissions=invite.permissions,
-    )
-    invite.is_consumed = True
-    invite.save()
+    """Accept a shared bucket invitation for the user it was sent to.
+
+    The invitation row is locked while it is checked, shared and marked
+    consumed, so a token is accepted once; if the share fails, the
+    invitation stays open. Accepting it again as the same user changes
+    nothing.
+    """
+    with transaction.atomic():
+        invite = _available_invitation(
+            BucketSharingInvite.objects.select_for_update(of=("self",)), user, token
+        )
+        if invite.owner_id == user.pk:
+            raise InvitedUserIsAccountOwner
+        if invite.is_consumed:
+            if invite.user_id == user.pk:
+                return invite
+            raise InvitationNotAvailable()
+        share_bucket(
+            owner_email=invite.owner.cloud_identity.email,
+            user_email=user.cloud_identity.email,
+            bucket_name=invite.shared_bucket_name,
+            workspace_project_id=invite.shared_workspace_name,
+            permissions=invite.permissions,
+        )
+        invite.user = user
+        invite.is_consumed = True
+        invite.save()
     return invite
 
 

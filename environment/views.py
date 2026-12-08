@@ -32,6 +32,8 @@ from environment.exceptions import (
     EnvironmentCreationFailed,
     GetAvailableEnvironmentsFailed,
     GetBillingAccountsListFailed,
+    InvitationNotAvailable,
+    InvitedUserIsAccountOwner,
     RenewEnvironmentCertificateFailed,
 )
 
@@ -538,8 +540,16 @@ def manage_billing_account(request, billing_account_id):
 @login_required
 def confirm_billing_account_sharing(request):
     if request.method == "POST":
-        token = request.POST["token"]
-        services.consume_billing_account_sharing_token(user=request.user, token=token)
+        try:
+            services.consume_billing_account_sharing_token(
+                user=request.user, token=request.POST.get("token")
+            )
+        except InvitationNotAvailable:
+            messages.error(request, services.INVITATION_NOT_AVAILABLE_MESSAGE)
+            return redirect("research_environments")
+        except InvitedUserIsAccountOwner:
+            messages.error(request, "You own this billing account.")
+            return redirect("research_environments")
         messages.info(
             request,
             "You accepted the billing invitation! The account will be accessible in a few moments.",
@@ -551,13 +561,17 @@ def confirm_billing_account_sharing(request):
         messages.error(request, "The invitation is either invalid or expired.")
         return redirect("research_environments")
 
-    invite = BillingAccountSharingInvite.objects.select_related("owner").get(
-        token=token, is_revoked=False
-    )
+    try:
+        invite = services.get_sharing_invitation(
+            BillingAccountSharingInvite, request.user, token
+        )
+    except InvitationNotAvailable:
+        invite = None
     context = {
         "token": token,
-        "invitation_owner": invite.owner,
-        "is_owner": request.user == invite.owner,
+        "invitation_owner": invite.owner if invite else None,
+        "is_owner": invite is not None and request.user == invite.owner,
+        "not_available_message": services.INVITATION_NOT_AVAILABLE_MESSAGE,
     }
     return render(request, "environment/manage_shared_billing_invitation.html", context)
 
@@ -669,8 +683,16 @@ def manage_shared_bucket_files(request, shared_workspace_name, shared_bucket_nam
 @login_required
 def confirm_bucket_sharing(request):
     if request.method == "POST":
-        token = request.POST["token"]
-        services.consume_bucket_sharing_token(user=request.user, token=token)
+        try:
+            services.consume_bucket_sharing_token(
+                user=request.user, token=request.POST.get("token")
+            )
+        except InvitationNotAvailable:
+            messages.error(request, services.INVITATION_NOT_AVAILABLE_MESSAGE)
+            return redirect("research_environments")
+        except InvitedUserIsAccountOwner:
+            messages.error(request, "You own this shared bucket.")
+            return redirect("research_environments")
         messages.info(
             request,
             "You accepted the shared bucket invitation! The bucket will be accessible in a few moments.",
@@ -682,13 +704,17 @@ def confirm_bucket_sharing(request):
         messages.error(request, "The invitation is either invalid or expired.")
         return redirect("research_environments")
 
-    invite = BucketSharingInvite.objects.select_related("owner").get(
-        token=token, is_revoked=False
-    )
+    try:
+        invite = services.get_sharing_invitation(
+            BucketSharingInvite, request.user, token
+        )
+    except InvitationNotAvailable:
+        invite = None
     context = {
         "token": token,
-        "invitation_owner": invite.owner,
-        "is_owner": request.user == invite.owner,
+        "invitation_owner": invite.owner if invite else None,
+        "is_owner": invite is not None and request.user == invite.owner,
+        "not_available_message": services.INVITATION_NOT_AVAILABLE_MESSAGE,
     }
     return render(request, "environment/manage_shared_bucket_invitation.html", context)
 

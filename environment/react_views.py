@@ -6,9 +6,10 @@ from environment.exceptions import (
     ChangeEnvironmentInstanceTypeFailed,
     GetAvailableEnvironmentsFailed,
     GetBillingAccountsListFailed,
+    InvitationNotAvailable,
+    InvitedUserIsAccountOwner,
 )
 from environment.models import VMInstance, GPUAccelerator, BucketSharingInvite
-from rest_framework.response import Response
 import json
 import re
 
@@ -534,7 +535,14 @@ def confirm_bucket_sharing(request):
     token = data.get("token")
     if not token:
         return JsonResponse({"error": "Missing invitation token"}, status=400)
-    services.consume_bucket_sharing_token(user=user, token=token)
+    try:
+        services.consume_bucket_sharing_token(user=user, token=token)
+    except InvitationNotAvailable:
+        return JsonResponse(
+            {"error": services.INVITATION_NOT_AVAILABLE_MESSAGE}, status=404
+        )
+    except InvitedUserIsAccountOwner:
+        return JsonResponse({"error": "You own this shared bucket."}, status=400)
     return HttpResponse(status=200)
 
 
@@ -544,16 +552,23 @@ def confirm_bucket_sharing(request):
 def get_bucket_sharing_invitation(request):
     token = request.GET.get("token")
     if not token:
-        return Response("The invitation is either invalid or expired.", status=400)
+        return JsonResponse(
+            {"error": "The invitation is either invalid or expired."}, status=400
+        )
 
-    invite = BucketSharingInvite.objects.select_related("owner").get(
-        token=token, is_revoked=False
-    )
+    try:
+        invite = services.get_sharing_invitation(
+            BucketSharingInvite, request.user, token
+        )
+    except InvitationNotAvailable:
+        return JsonResponse(
+            {"error": services.INVITATION_NOT_AVAILABLE_MESSAGE}, status=404
+        )
     return JsonResponse(
         {
             "bucket_sharing_invite": serializers.serialize_bucket_sharing_invitations(
-                invite
-            )
+                [invite]
+            )[0]
         },
         status=200,
     )
@@ -628,7 +643,14 @@ def confirm_billing_account_sharing(request):
     token = data.get("token")
     if not token:
         return JsonResponse({"error": "Missing invitation token"}, status=400)
-    services.consume_billing_account_sharing_token(user=user, token=token)
+    try:
+        services.consume_billing_account_sharing_token(user=user, token=token)
+    except InvitationNotAvailable:
+        return JsonResponse(
+            {"error": services.INVITATION_NOT_AVAILABLE_MESSAGE}, status=404
+        )
+    except InvitedUserIsAccountOwner:
+        return JsonResponse({"error": "You own this billing account."}, status=400)
     return HttpResponse(status=200)
 
 

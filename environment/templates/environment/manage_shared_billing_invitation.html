@@ -24,7 +24,7 @@
     </div>
   {% else %}
     <div class="card-header">
-      This invitation has been revoked
+      {{ not_available_message }}
     </div>
     <div class="card-body">
       <a class="btn btn-primary mt-3" href="{% url 'research_environments' %}">Return to Environments page</a>
