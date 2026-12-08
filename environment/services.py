@@ -431,14 +431,22 @@ def share_billing_account(owner_email: str, user_email: str, billing_account_id:
 
 
 def revoke_billing_account_access(billing_account_sharing_invite_id: int):
-    billing_account_sharing_invite = BillingAccountSharingInvite.objects.select_related(
-        "owner__cloud_identity", "user__cloud_identity"
-    ).get(pk=billing_account_sharing_invite_id)
-    billing_account_sharing_invite.is_revoked = True
-    billing_account_sharing_invite.save()
+    """Revoke the invite, and the access it granted if it was consumed.
 
-    if billing_account_sharing_invite.is_consumed:
-        _revoke_consumed_billing_account_access(billing_account_sharing_invite)
+    The row is locked as the share task locks it, so a share in progress
+    finishes first and its access is then revoked here.
+    """
+    with transaction.atomic():
+        billing_account_sharing_invite = (
+            BillingAccountSharingInvite.objects.select_for_update(of=("self",))
+            .select_related("owner__cloud_identity", "user__cloud_identity")
+            .get(pk=billing_account_sharing_invite_id)
+        )
+        billing_account_sharing_invite.is_revoked = True
+        billing_account_sharing_invite.save()
+
+        if billing_account_sharing_invite.is_consumed:
+            _revoke_consumed_billing_account_access(billing_account_sharing_invite)
 
 
 @handle_api_error(

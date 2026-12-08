@@ -635,27 +635,42 @@ class RevokeBillingAccountSharingTestCase(TestCase):
         )
 
     @patch("environment.api.revoke_billing_account_access")
-    @patch("environment.models.BillingAccountSharingInvite.objects.select_related")
-    def test_revokes_access_from_user(
-        self, mock_select_related, mock_revoke_billing_account_access
-    ):
-        mock_invite = Mock(spec=BillingAccountSharingInvite)
-        mock_invite.owner = self.user
-        mock_invite.user = self.user2
-        mock_invite.is_consumed = True
-        mock_invite.billing_account_id = "billing-id"
-        mock_select_related.return_value.get.return_value = mock_invite
-        mock_revoke_billing_account_access.return_value = ""
-
-        revoke_billing_account_access(1)
-
-        mock_select_related.assert_called_once_with(
-            "owner__cloud_identity", "user__cloud_identity"
+    def test_revokes_access_from_user(self, mock_revoke_billing_account_access):
+        mock_revoke_billing_account_access.return_value = Mock(ok=True)
+        invite = BillingAccountSharingInvite.objects.create(
+            owner=self.user,
+            user=self.user2,
+            user_contact_email=self.user2.email,
+            billing_account_id="012345-6789AB-CDEF01",
+            is_consumed=True,
         )
-        mock_select_related.return_value.get.assert_called_once_with(pk=1)
-        mock_invite.save.assert_called_once()
-        self.assertTrue(mock_invite.is_revoked)
-        mock_revoke_billing_account_access.assert_called_once()
+
+        revoke_billing_account_access(invite.pk)
+
+        invite.refresh_from_db()
+        self.assertTrue(invite.is_revoked)
+        mock_revoke_billing_account_access.assert_called_once_with(
+            owner_email=self.user.cloud_identity.email,
+            user_email=self.user2.cloud_identity.email,
+            billing_account_id="012345-6789AB-CDEF01",
+        )
+
+    @patch("environment.api.revoke_billing_account_access")
+    def test_unconsumed_invite_is_revoked_without_an_api_call(
+        self, mock_revoke_billing_account_access
+    ):
+        invite = BillingAccountSharingInvite.objects.create(
+            owner=self.user,
+            user=self.user2,
+            user_contact_email=self.user2.email,
+            billing_account_id="012345-6789AB-CDEF01",
+        )
+
+        revoke_billing_account_access(invite.pk)
+
+        invite.refresh_from_db()
+        self.assertTrue(invite.is_revoked)
+        mock_revoke_billing_account_access.assert_not_called()
 
 
 class RevokeBucketSharingTestCase(TestCase):

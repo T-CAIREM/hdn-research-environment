@@ -90,7 +90,18 @@ def _log_dry_run(
 def give_user_permission_to_access_billing_account(
     invite_id: int, owner_email: str, user_email: str, billing_account_id: str
 ):
-    invite = BillingAccountSharingInvite.objects.get(pk=invite_id)
+    # The invite is read under a row lock, so a revocation that commits
+    # first is seen here and one that comes later waits for this share.
+    invite = (
+        BillingAccountSharingInvite.objects.select_for_update(of=("self",))
+        .filter(pk=invite_id)
+        .first()
+    )
+    if invite is None or invite.is_revoked:
+        logger.info(
+            "Billing account share skipped: invite %s is revoked or gone", invite_id
+        )
+        return
     invite.is_consumed = True
     invite.save()
     share_billing_account(owner_email, user_email, billing_account_id)
