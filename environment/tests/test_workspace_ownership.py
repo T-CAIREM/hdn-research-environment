@@ -534,7 +534,7 @@ class WorkspaceActionsTestCase(ListsAndApiMixin, TestCase):
             OWN_SHARED_WORKSPACE, "billing-own", user_email="member@cloud.example.com"
         )
 
-    def test_billing_of_a_workspace_the_user_collaborates_on_is_not_changed(self):
+    def test_billing_of_a_members_workspace_that_has_one_is_not_changed(self):
         response = self.send(
             "POST",
             reverse("react_views.update_workspace_billing_account"),
@@ -545,6 +545,104 @@ class WorkspaceActionsTestCase(ListsAndApiMixin, TestCase):
         )
         self.assertEqual(response.status_code, 404)
         self.assertEqual(self.called_api(), [])
+
+    def test_member_connects_billing_to_a_workspace_without_one(self):
+        self.workspaces.append(
+            make_workspace(
+                gcp_project_id="workspace-no-billing", is_owner=False, billing=None
+            )
+        )
+        self.api_returns("update_workspace_billing_account", {})
+        response = self.send(
+            "POST",
+            reverse("react_views.update_workspace_billing_account"),
+            {
+                "workspace_project_id": "workspace-no-billing",
+                "billing_account_id": "billing-own",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            self.api_calls["update_workspace_billing_account"].call_args.args[:2],
+            ("workspace-no-billing", "billing-own"),
+        )
+        page = self.client.get(
+            reverse(
+                "update_workspace_billing_account",
+                kwargs={
+                    "workspace_project_id": "workspace-no-billing",
+                    "current_billing_account_id": "__none__",
+                },
+            )
+        )
+        self.assertEqual(page.status_code, 200)
+
+    def test_members_of_a_sharing_workspace_without_billing_do_not_connect_one(self):
+        self.shared_workspaces.append(
+            make_shared_workspace(
+                gcp_project_id="sharing-no-billing", is_owner=False, billing=None
+            )
+        )
+        response = self.send(
+            "POST",
+            reverse("react_views.update_workspace_billing_account"),
+            {
+                "workspace_project_id": "sharing-no-billing",
+                "billing_account_id": "billing-own",
+            },
+        )
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(self.called_api(), [])
+
+    def test_workspace_list_offers_what_the_server_allows(self):
+        self.workspaces = [
+            make_workspace(
+                workbenches=[
+                    make_workbench(
+                        workbench_type=EnvironmentType.RSTUDIO, instance="rs-own"
+                    )
+                ]
+            ),
+            make_workspace(
+                gcp_project_id="workspace-no-billing",
+                is_owner=False,
+                billing=None,
+                workbenches=[
+                    make_workbench(
+                        workspace="workspace-no-billing",
+                        instance="rs-shared",
+                        workbench_type=EnvironmentType.RSTUDIO,
+                    )
+                ],
+            ),
+            make_workspace(gcp_project_id=OTHER_WORKSPACE, is_owner=False),
+        ]
+        expiring = "2000-01-01T00:00:00Z"
+        for workspace in self.workspaces:
+            for workbench in workspace.workbenches:
+                workbench.rstudio_ssl_certificate_expiration_date = expiring
+        with patch("environment.services.get_running_workflows", return_value=[]):
+            content = self.client.get(reverse("research_environments")).content.decode()
+        connect = reverse(
+            "update_workspace_billing_account",
+            kwargs={
+                "workspace_project_id": "workspace-no-billing",
+                "current_billing_account_id": "__none__",
+            },
+        )
+        self.assertIn(f'href="{connect}"', content)
+        self.assertNotIn(
+            reverse(
+                "update_workspace_billing_account",
+                kwargs={
+                    "workspace_project_id": OTHER_WORKSPACE,
+                    "current_billing_account_id": "__none__",
+                },
+            ),
+            content,
+        )
+        self.assertIn('data-target="#renew-rs-own"', content)
+        self.assertNotIn('data-target="#renew-rs-shared"', content)
 
     def test_lists_that_cannot_load_refuse_without_calling_the_api(self):
         self.mock_workspaces.side_effect = GetAvailableEnvironmentsFailed("down")
@@ -699,12 +797,14 @@ class WorkbenchActionsTestCase(ListsAndApiMixin, TestCase):
             self.assertEqual(response.status_code, 404)
         self.assertEqual(self.called_api(), [])
 
-    def test_certificate_renewal_for_any_listed_workbench(self):
+    def test_certificate_renewal_is_for_the_workspace_owner(self):
         url = reverse("renew_environment_certificate")
-        response = self.send(
-            "PATCH", url, {"gcp_project_id": "workspace-unknown", "instance_name": "x"}
-        )
-        self.assertEqual(response.status_code, 404)
+        for body in (
+            {"gcp_project_id": "workspace-unknown", "instance_name": "x"},
+            {"gcp_project_id": OTHER_WORKSPACE, "instance_name": OTHER_INSTANCE},
+        ):
+            response = self.send("PATCH", url, body)
+            self.assertEqual(response.status_code, 404, body)
         self.assertEqual(self.called_api(), [])
         response = self.send(
             "PATCH",

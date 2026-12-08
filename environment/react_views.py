@@ -764,7 +764,7 @@ def delete_shared_bucket_content(request, bucket_name):
 def update_workspace_billing_account(request):
     data = ownership.json_body(request)
     user = request.user
-    # A research or sharing workspace the user owns.
+    # A workspace the user owns, or a member's workspace without billing.
     workspace = ownership.billable_workspace(request, data.get("workspace_project_id"))
     billing_accounts_list = services.get_billing_accounts_list(user)
 

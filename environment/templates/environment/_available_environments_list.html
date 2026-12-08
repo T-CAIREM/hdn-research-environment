@@ -69,8 +69,14 @@
                                     {% endif %}
                                 {% endif %}
                             {% elif workspace.status.value == "created" %}
-                                {# Billing is changed by the workspace owner only. #}
                                 <small class="text-muted">(shared)</small>
+                    {% if not workspace.gcp_billing_id and workspace.status.value == "created" %}
+                        <div class="mt-2">
+                            <a class="btn btn-warning btn-sm" href="{% url 'update_workspace_billing_account' workspace_project_id=workspace.gcp_project_id current_billing_account_id='__none__' %}">
+                                Connect billing account
+                            </a>
+                        </div>
+                    {% endif %}
                 {% endif %}
 
             {# Display service errors as badges #}
@@ -145,7 +151,7 @@
                                                 </div>
                                                 <div class="col-md-3">
                                                     <small>
-                                                        {% if not environment.is_in_progress and  environment.type.value == "rstudio" %}
+                                                        {% if workspace.is_owner and not environment.is_in_progress and environment.type.value == "rstudio" %}
                                                             {% environment_renew_certificate_modal environment button_type="modal_renew" %}
                                                         {% endif %}
                                                         <i>Environment type:</i>

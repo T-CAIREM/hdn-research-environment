@@ -124,12 +124,24 @@ def shared_workspace(
 
 
 def billable_workspace(request, gcp_project_id):
-    """A research or shared workspace the user owns: the ones whose billing
-    account the user may change."""
+    """A workspace whose billing account the user may set.
+
+    The owner of a research or sharing workspace may change its billing
+    account. A member of a research workspace (listed for the user, owned by
+    someone else) may connect one only while the workspace has none.
+    """
     try:
         return workspace(request, gcp_project_id, role=OWNER)
     except TargetNotFound:
+        pass
+    try:
         return shared_workspace(request, gcp_project_id, role=OWNER)
+    except TargetNotFound:
+        pass
+    member_workspace = workspace(request, gcp_project_id, role=COLLABORATOR)
+    if member_workspace.gcp_billing_id:
+        raise TargetNotFound()
+    return member_workspace
 
 
 def workbench(

@@ -837,12 +837,8 @@ def delete_environment(request):
 @ownership.json_target_errors
 def renew_environment_certificate(request):
     data = ownership.json_body(request)
-    # The workspace list offers renewal on every workbench it shows the user.
     workbench = ownership.workbench(
-        request,
-        data.get("gcp_project_id"),
-        instance_name=data.get("instance_name"),
-        role=ownership.ANY,
+        request, data.get("gcp_project_id"), instance_name=data.get("instance_name")
     )
     try:
         services.renew_environment_certificate(
@@ -1348,14 +1344,16 @@ def update_workspace_billing_account(
     request, workspace_project_id, current_billing_account_id
 ):
     try:
-        # A research or sharing workspace the user owns.
+        # A workspace the user owns, or a member's workspace without billing.
         workspace_project_id = ownership.billable_workspace(
             request, workspace_project_id
         ).gcp_project_id
     except (ownership.TargetNotFound, ownership.OwnershipListsUnavailable):
         # Raised errors are rendered by try_except_context_decorator; redirect
         # with a message instead so the refusal is explicit.
-        messages.error(request, "Only the workspace owner can change its billing.")
+        messages.error(
+            request, "You cannot change the billing account of this workspace."
+        )
         return redirect("research_environments")
     billing_accounts_list = services.get_billing_accounts_list(request.user)
 
