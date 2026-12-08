@@ -29,6 +29,7 @@ from environment.forms import (
     CloudIdentityPasswordForm,
 )
 from django.apps import apps
+import environment.ownership as ownership
 import environment.services as services
 import environment.serializers as serializers
 from environment.decorators import (
@@ -127,13 +128,14 @@ def create_workspace(request):
 @login_required
 @cloud_identity_required
 @session_user_only
+@ownership.json_target_errors
 def delete_workspace(request):
-    data = json.loads(request.body)
-    user = request.user
+    data = ownership.json_body(request)
+    workspace = ownership.workspace(request, data.get("gcp_project_id"))
     services.delete_workspace(
-        user=user,
-        gcp_project_id=data.get("gcp_project_id"),
-        billing_account_id=data.get("billing_account_id"),
+        user=request.user,
+        gcp_project_id=workspace.gcp_project_id,
+        billing_account_id=workspace.gcp_billing_id,
     )
     return HttpResponse(status=202)
 
@@ -161,13 +163,14 @@ def create_shared_workspace(request):
 @login_required
 @cloud_identity_required
 @session_user_only
+@ownership.json_target_errors
 def delete_shared_workspace(request):
-    data = json.loads(request.body)
-    user = request.user
+    data = ownership.json_body(request)
+    shared_workspace = ownership.shared_workspace(request, data.get("gcp_project_id"))
     services.delete_shared_workspace(
-        user=user,
-        gcp_project_id=data.get("gcp_project_id"),
-        billing_account_id=data.get("billing_account_id"),
+        user=request.user,
+        gcp_project_id=shared_workspace.gcp_project_id,
+        billing_account_id=shared_workspace.gcp_billing_id,
     )
     return HttpResponse(status=202)
 
@@ -212,27 +215,17 @@ def get_available_projects(request):
 @login_required
 @cloud_identity_required
 @session_user_only
+@ownership.json_target_errors
 def create_research_environment(request, workspace_project_id):
-    data = json.loads(request.body)
+    data = ownership.json_body(request)
     user = request.user
 
-    with concurrent.futures.ThreadPoolExecutor() as executor:
-        workspace_get_feature = executor.submit(
-            services.get_simplified_workspace, workspace_project_id, request.user
-        )
-        shared_buckets = data.get("shared_bucket", [])  # assume this is a list
-        futures = [
-            executor.submit(services.get_shared_bucket, bucket, request.user)
-            for bucket in shared_buckets
-        ]
-
-    shared_bucket = [
-        bucket for bucket in (future.result() for future in futures) if bucket
-    ]
-    workspace = workspace_get_feature.result()
-
+    # Workbenches are created only in a workspace the user owns, and only with
+    # shared buckets the user's own list holds, as on the HTML form.
+    workspace = ownership.workspace(request, workspace_project_id, role=ownership.OWNER)
     if not workspace.status == WorkspaceStatus.CREATED:
         return HttpResponse("Workspace is not available", status=406)
+    shared_bucket = services.get_shared_buckets(ownership.shared_workspaces(request))
 
     # Only a dataset the user is entitled to, as on the HTML creation form
     # (whose choices come from the same accessible_by query).
@@ -256,12 +249,11 @@ def create_research_environment(request, workspace_project_id):
 
     if form.is_valid():
         machine_type = form.cleaned_data["machine_type"]
-        workspaces = services.get_workspaces_list(user)
         running_cpu = sum(
             workbench.cpu
-            for workspace in workspaces
-            if hasattr(workspace, "workbenches")
-            for workbench in workspace.workbenches
+            for listed in ownership.workspaces(request)
+            if hasattr(listed, "workbenches")
+            for workbench in listed.workbenches
             if hasattr(workbench, "is_running") and workbench.is_running
         )
         if running_cpu + machine_type.cpu > constants.MAX_CPU_USAGE:
@@ -285,7 +277,7 @@ def create_research_environment(request, workspace_project_id):
         services.create_research_environment(
             user=user,
             project=project,
-            workspace_project_id=form.cleaned_data["workspace_project_id"],
+            workspace_project_id=workspace.gcp_project_id,
             machine_type=machine_type,
             workbench_type=form.cleaned_data["environment_type"],
             disk_size=form.cleaned_data.get("disk_size"),
@@ -303,14 +295,17 @@ def create_research_environment(request, workspace_project_id):
 @login_required
 @cloud_identity_required
 @session_user_only
+@ownership.json_target_errors
 def delete_research_environment(request):
-    data = json.loads(request.body)
-    user = request.user
+    data = ownership.json_body(request)
+    workbench = ownership.workbench(
+        request, data.get("gcp_project_id"), instance_name=data.get("instance_id")
+    )
     services.delete_environment(
-        user=user,
-        workspace_project_id=data["gcp_project_id"],
-        workbench_type=data["environment_type"],
-        workbench_resource_id=data["instance_id"],
+        user=request.user,
+        workspace_project_id=workbench.workspace_name,
+        workbench_type=workbench.type.value,
+        workbench_resource_id=workbench.gcp_identifier,
     )
     return HttpResponse(status=202)
 
@@ -319,11 +314,20 @@ def delete_research_environment(request):
 @login_required
 @cloud_identity_required
 @session_user_only
+@ownership.json_target_errors
 def leave_shared_environment(request):
-    data = json.loads(request.body)
+    data = ownership.json_body(request)
+    # Only a collaborator leaves: the workbench is listed for the user in a
+    # workspace they do not own.
+    workbench = ownership.workbench(
+        request,
+        data.get("gcp_project_id"),
+        service_account_name=data.get("service_account_name"),
+        role=ownership.COLLABORATOR,
+    )
     services.remove_workbench_collaborator(
-        workspace_project_id=data["gcp_project_id"],
-        service_account_name=data["service_account_name"],
+        workspace_project_id=workbench.workspace_name,
+        service_account_name=workbench.service_account_name,
         collaborator_email=request.user.cloud_identity.email,
     )
     return HttpResponse(status=200)
@@ -333,14 +337,17 @@ def leave_shared_environment(request):
 @login_required
 @cloud_identity_required
 @session_user_only
+@ownership.json_target_errors
 def stop_running_environment(request):
-    data = json.loads(request.body)
-    user = request.user
+    data = ownership.json_body(request)
+    workbench = ownership.workbench(
+        request, data.get("gcp_project_id"), instance_name=data.get("instance_id")
+    )
     services.stop_running_environment(
-        workbench_type=data["environment_type"],
-        workbench_resource_id=data["instance_id"],
-        user=user,
-        workspace_project_id=data["gcp_project_id"],
+        workbench_type=workbench.type.value,
+        workbench_resource_id=workbench.gcp_identifier,
+        user=request.user,
+        workspace_project_id=workbench.workspace_name,
     )
     return HttpResponse(status=200)
 
@@ -349,52 +356,37 @@ def stop_running_environment(request):
 @login_required
 @cloud_identity_required
 @session_user_only
+@ownership.json_target_errors
 def start_stopped_environment(request):
-    data = json.loads(request.body)
-    user = request.user
-    workspaces = services.get_workspaces_list(user)
-    target_workbench = next(
-        (
-            workbench
-            for workspace in workspaces
-            if hasattr(workspace, "workbenches")
-            for workbench in workspace.workbenches
-            if hasattr(workbench, "gcp_identifier")
-            and workbench.gcp_identifier == data["instance_id"]
-        ),
-        None,
+    data = ownership.json_body(request)
+    target_workbench = ownership.workbench(
+        request, data.get("gcp_project_id"), instance_name=data.get("instance_id")
     )
-    if target_workbench is not None:
-        running_cpu = sum(
-            workbench.cpu
-            for workspace in workspaces
-            if hasattr(workspace, "workbenches")
-            for workbench in workspace.workbenches
-            if hasattr(workbench, "is_running") and workbench.is_running
+    running_cpu = sum(
+        workbench.cpu
+        for listed in ownership.workspaces(request)
+        if hasattr(listed, "workbenches")
+        for workbench in listed.workbenches
+        if hasattr(workbench, "is_running") and workbench.is_running
+    )
+    if running_cpu + target_workbench.cpu > constants.MAX_CPU_USAGE:
+        return JsonResponse(
+            {
+                "error": (
+                    f"CPU limit exceeded. You are currently using {running_cpu} vCPUs "
+                    f"out of the {constants.MAX_CPU_USAGE} vCPU limit. "
+                    f"Starting this environment requires {target_workbench.cpu + running_cpu - constants.MAX_CPU_USAGE} additional vCPUs."
+                )
+            },
+            status=400,
         )
-        if running_cpu + target_workbench.cpu > constants.MAX_CPU_USAGE:
-            return JsonResponse(
-                {
-                    "error": (
-                        f"CPU limit exceeded. You are currently using {running_cpu} vCPUs "
-                        f"out of the {constants.MAX_CPU_USAGE} vCPU limit. "
-                        f"Starting this environment requires {target_workbench.cpu + running_cpu - constants.MAX_CPU_USAGE} additional vCPUs."
-                    )
-                },
-                status=400,
-            )
     services.start_stopped_environment(
-        user=user,
-        workbench_type=data["environment_type"],
-        workbench_resource_id=data["instance_id"],
-        workspace_project_id=data["gcp_project_id"],
-        # Taken from the workspaces list already fetched above, so the draft
-        # state gate reads an identifier the API reported, not a request field.
-        dataset_identifier=(
-            target_workbench.dataset_identifier
-            if target_workbench is not None
-            else None
-        ),
+        user=request.user,
+        workbench_type=target_workbench.type.value,
+        workbench_resource_id=target_workbench.gcp_identifier,
+        workspace_project_id=target_workbench.workspace_name,
+        # The draft state gate reads the identifier the API reported.
+        dataset_identifier=target_workbench.dataset_identifier,
     )
     return HttpResponse(status=200)
 
@@ -403,16 +395,19 @@ def start_stopped_environment(request):
 @login_required
 @cloud_identity_required
 @session_user_only
+@ownership.json_target_errors
 def change_environment_machine_type(request):
-    data = json.loads(request.body)
-    user = request.user
+    data = ownership.json_body(request)
+    workbench = ownership.workbench(
+        request, data.get("gcp_project_id"), instance_name=data.get("instance_name")
+    )
     try:
         services.change_environment_machine_type(
-            user=user,
-            workspace_project_id=data["gcp_project_id"],
-            machine_type=data["machine_type"],
-            workbench_type=data["environment_type"],
-            workbench_resource_id=data["instance_name"],
+            user=request.user,
+            workspace_project_id=workbench.workspace_name,
+            machine_type=data.get("machine_type"),
+            workbench_type=workbench.type.value,
+            workbench_resource_id=workbench.gcp_identifier,
         )
         return HttpResponse(status=202)
     except ChangeEnvironmentInstanceTypeFailed as e:
@@ -423,10 +418,14 @@ def change_environment_machine_type(request):
 @login_required
 @cloud_identity_required
 @session_user_only
+@ownership.json_target_errors
 def create_shared_bucket(request, workspace_id):
-    data = json.loads(request.body)
+    data = ownership.json_body(request)
     user = request.user
-    shared_workspace = services.get_simplified_workspace(workspace_id, user)
+    # Buckets are created only in a sharing workspace the user owns.
+    shared_workspace = ownership.shared_workspace(
+        request, workspace_id, role=ownership.OWNER
+    )
 
     if not shared_workspace.status == WorkspaceStatus.CREATED:
         return HttpResponse("Workspace is not available", status=406)
@@ -437,7 +436,7 @@ def create_shared_bucket(request, workspace_id):
             user=user,
             region=form.cleaned_data["region"],
             user_defined_bucket_name=form.cleaned_data["user_defined_bucket_name"],
-            workspace_project_id=form.cleaned_data["workspace_project_id"],
+            workspace_project_id=shared_workspace.gcp_project_id,
         )
         return HttpResponse(status=202)
     else:
@@ -462,12 +461,14 @@ def delete_shared_bucket(request):
 @login_required
 @cloud_identity_required
 @session_user_only
+@ownership.json_target_errors
 def share_bucket(request, shared_workspace_name, shared_bucket_name):
-    data = json.loads(request.body)
+    data = ownership.json_body(request)
     user = request.user
-    shared_workspaces = services.get_shared_workspaces_list(user)
-    if not services.is_shared_bucket_owner(shared_workspaces, shared_bucket_name):
-        raise Http404()
+    # The user's own bucket, listed under the sharing workspace in the URL.
+    ownership.shared_bucket(
+        request, shared_workspace_name, shared_bucket_name, owner=True
+    )
 
     bucket_sharing_form = BucketSharingForm(
         data,
@@ -726,16 +727,17 @@ def delete_shared_bucket_content(request, bucket_name):
 @cloud_identity_required
 @billing_account_required
 @session_user_only
+@ownership.json_target_errors
 def update_workspace_billing_account(request):
-    data = json.loads(request.body)
+    data = ownership.json_body(request)
     user = request.user
-    if not services.is_workspace_owner(user, data.get("workspace_project_id")):
-        raise Http404()
+    # A workspace the user owns, or a member's workspace without billing.
+    workspace = ownership.billable_workspace(request, data.get("workspace_project_id"))
     billing_accounts_list = services.get_billing_accounts_list(user)
 
     form = UpdateWorkspaceBillingAccountForm(
         data,
-        workspace_project_id=data["workspace_project_id"],
+        workspace_project_id=workspace.gcp_project_id,
         billing_accounts_list=billing_accounts_list,
     )
     if form.is_valid():
@@ -750,8 +752,10 @@ def update_workspace_billing_account(request):
 @login_required
 @cloud_identity_required
 @session_user_only
+@ownership.json_target_errors
 def get_quotas(request, workspace_project_id):
-    quotas_data_list = services.list_quotas_data(workspace_project_id)
+    workspace = ownership.workspace(request, workspace_project_id, role=ownership.OWNER)
+    quotas_data_list = services.list_quotas_data(workspace.gcp_project_id)
 
     return JsonResponse({"quotas": serializers.serialize_quotas(quotas_data_list)})
 
@@ -799,32 +803,28 @@ def front_page_buttons(request):
 @login_required
 @cloud_identity_required
 @session_user_only
+@ownership.json_target_errors
 def get_collaborative_environment(
     request, workspace_project_id, environment_name, service_account_name
 ):
-    workbench = services.get_owned_workbench(
-        request.user, workspace_project_id, service_account_name
+    workbench = ownership.workbench(
+        request, workspace_project_id, service_account_name=service_account_name
     )
-    if workbench is None:
-        return JsonResponse(
-            {"error": f"Failed to access {environment_name} management panel"},
-            status=403,
-        )
 
     collaborators = services.get_workbench_collaborators(
-        workspace_project_id=workspace_project_id,
-        service_account_name=service_account_name,
+        workspace_project_id=workbench.workspace_name,
+        service_account_name=workbench.service_account_name,
     )
 
     notifications = services.get_workbench_notifications(
-        workspace_project_id=workspace_project_id,
-        service_account_name=service_account_name,
+        workspace_project_id=workbench.workspace_name,
+        service_account_name=workbench.service_account_name,
     )
 
     return JsonResponse(
         {
-            "workspace_project_id": workspace_project_id,
-            "environment_name": environment_name,
+            "workspace_project_id": workbench.workspace_name,
+            "environment_name": workbench.gcp_identifier,
             "collaborators": collaborators,
             "notifications": serializers.serialize_notifications(notifications),
             "workbench_owner_username": workbench.workbench_owner_username,
@@ -836,13 +836,12 @@ def get_collaborative_environment(
 @login_required
 @cloud_identity_required
 @session_user_only
+@ownership.json_target_errors
 def add_collaborator(request, workspace_project_id, service_account_name):
-    data = json.loads(request.body)
-    workbench = services.get_owned_workbench(
-        request.user, workspace_project_id, service_account_name
+    data = ownership.json_body(request)
+    workbench = ownership.workbench(
+        request, workspace_project_id, service_account_name=service_account_name
     )
-    if workbench is None:
-        return JsonResponse({"error": "Forbidden"}, status=403)
 
     collaborator_email = data.get("collaborator_email")
     if not collaborator_email:
@@ -862,8 +861,8 @@ def add_collaborator(request, workspace_project_id, service_account_name):
         return JsonResponse({"error": str(e)}, status=400)
 
     services.add_workbench_collaborator(
-        workspace_project_id=workspace_project_id,
-        service_account_name=service_account_name,
+        workspace_project_id=workbench.workspace_name,
+        service_account_name=workbench.service_account_name,
         collaborator_email=collaborator_email,
     )
     return HttpResponse(status=200)
@@ -873,23 +872,20 @@ def add_collaborator(request, workspace_project_id, service_account_name):
 @login_required
 @cloud_identity_required
 @session_user_only
+@ownership.json_target_errors
 def remove_collaborator(request, workspace_project_id, service_account_name):
-    data = json.loads(request.body)
-    if (
-        services.get_owned_workbench(
-            request.user, workspace_project_id, service_account_name
-        )
-        is None
-    ):
-        return JsonResponse({"error": "Forbidden"}, status=403)
+    data = ownership.json_body(request)
+    workbench = ownership.workbench(
+        request, workspace_project_id, service_account_name=service_account_name
+    )
 
     collaborator_email = data.get("collaborator_email")
     if not collaborator_email:
         return HttpResponse("Missing collaborator email", status=400)
 
     services.remove_workbench_collaborator(
-        workspace_project_id=workspace_project_id,
-        service_account_name=service_account_name,
+        workspace_project_id=workbench.workspace_name,
+        service_account_name=workbench.service_account_name,
         collaborator_email=collaborator_email,
     )
     return HttpResponse(status=200)
@@ -899,25 +895,22 @@ def remove_collaborator(request, workspace_project_id, service_account_name):
 @login_required
 @cloud_identity_required
 @session_user_only
+@ownership.json_target_errors
 def mark_notification_viewed(request):
-    data = json.loads(request.body)
-    workspace_project_id = data.get("workspace_project_id")
-    service_account_name = data.get("service_account_name")
-    if (
-        services.get_owned_workbench(
-            request.user, workspace_project_id, service_account_name
-        )
-        is None
-    ):
-        return JsonResponse({"error": "Forbidden"}, status=403)
+    data = ownership.json_body(request)
+    workbench = ownership.workbench(
+        request,
+        data.get("workspace_project_id"),
+        service_account_name=data.get("service_account_name"),
+    )
 
     notification_id = data.get("notification_id")
     if not notification_id:
         return HttpResponse("Missing notification ID", status=400)
     if not services.is_workbench_notification(
-        workspace_project_id, service_account_name, notification_id
+        workbench.workspace_name, workbench.service_account_name, notification_id
     ):
-        return JsonResponse({"error": "Forbidden"}, status=403)
+        raise ownership.TargetNotFound()
 
     success = services.mark_notification_as_viewed(notification_id)
     return JsonResponse({"success": success})
@@ -927,18 +920,15 @@ def mark_notification_viewed(request):
 @login_required
 @cloud_identity_required
 @session_user_only
+@ownership.json_target_errors
 def clear_all_notifications(request, workspace_project_id, service_account_name):
-    if (
-        services.get_owned_workbench(
-            request.user, workspace_project_id, service_account_name
-        )
-        is None
-    ):
-        return JsonResponse({"error": "Forbidden"}, status=403)
+    workbench = ownership.workbench(
+        request, workspace_project_id, service_account_name=service_account_name
+    )
 
     success = services.clear_all_notifications(
-        workspace_project_id=workspace_project_id,
-        service_account_name=service_account_name,
+        workspace_project_id=workbench.workspace_name,
+        service_account_name=workbench.service_account_name,
     )
     return JsonResponse({"success": success})
 
@@ -971,13 +961,16 @@ def search_users_by_cloud_email(request):
 @login_required
 @cloud_identity_required
 @session_user_only
+@ownership.json_target_errors
 def check_execution_status(request):
-    execution_resource_name = request.GET["execution_resource_name"]
-    execution = services.get_execution(execution_resource_name=execution_resource_name)
+    workflow = ownership.execution(request, request.GET.get("execution_resource_name"))
+    execution = services.get_execution(
+        execution_resource_name=workflow.execution_resource_name
+    )
     finished = execution.status != WorkflowStatus.IN_PROGRESS
     if finished:
         services.mark_workflow_as_finished(
-            execution_resource_name=execution_resource_name,
+            execution_resource_name=workflow.execution_resource_name,
         )
     return JsonResponse({"finished": finished})
 

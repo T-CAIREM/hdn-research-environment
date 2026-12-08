@@ -14,7 +14,7 @@ from environment.config import (
     get_organization_domain,
     get_support_email,
 )
-from environment.entities import WorkspaceStatus
+from environment.entities import SharedWorkspace, WorkspaceStatus
 from environment.exceptions import CreateSharedBucketFailed
 from environment.views import create_shared_bucket
 
@@ -143,8 +143,12 @@ class DeploymentTemplateTests(SimpleTestCase):
         request = RequestFactory().post("/environments/sharing/bucket/create/workspace")
         request.user = self.user
         request.user.is_authenticated = True
-        workspace = SimpleNamespace(
-            gcp_project_id="workspace", status=WorkspaceStatus.CREATED
+        workspace = SharedWorkspace(
+            gcp_project_id="workspace",
+            gcp_billing_id="billing",
+            is_owner=True,
+            status=WorkspaceStatus.CREATED,
+            buckets=[],
         )
         with (
             patch(
