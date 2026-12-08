@@ -1014,15 +1014,21 @@ def check_execution_status(request):
     return JsonResponse({"finished": finished})
 
 
+@require_POST
 @login_required
 @cloud_identity_required
 def generate_signed_url(request, bucket_name):
     filename = request.POST.get("filename")
-    size = request.POST.get("size")
+    try:
+        size = int(request.POST.get("size"))
+    except (TypeError, ValueError):
+        return JsonResponse({"error": "Invalid file size."}, status=400)
+    if not filename:
+        return JsonResponse({"error": "Missing file name."}, status=400)
 
     signed_url = services.generate_signed_url(
         bucket_name=bucket_name,
-        size=int(size),
+        size=size,
         filename=filename,
         user=request.user,
     )
@@ -1078,13 +1084,16 @@ def export_shared_bucket_file(request, bucket_name):
     return JsonResponse(payload, status=status)
 
 
+@require_POST
 @login_required
 @cloud_identity_required
 def create_shared_bucket_directory(request, bucket_name):
-    data = json.loads(request.body)
+    data = ownership.json_body(request)
     parent_path = services.parse_bucket_folder(data.get("parent_path"))
     if parent_path is None:
         return JsonResponse({"error": "Invalid folder."}, status=400)
+    if not isinstance(data.get("directory_name"), str) or not data["directory_name"]:
+        return JsonResponse({"error": "Missing folder name."}, status=400)
     services.create_shared_bucket_directory(
         bucket_name=bucket_name,
         parent_path=parent_path,

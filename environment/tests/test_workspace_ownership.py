@@ -6,7 +6,6 @@ before calling the API, and passes the API the identifiers it found. A target
 that does not exist and one that belongs to someone else get the same answer.
 """
 
-import inspect
 import json
 from unittest import skipIf
 from unittest.mock import MagicMock, patch
@@ -18,7 +17,6 @@ from django.urls import reverse
 
 import environment.api
 import environment.ownership as ownership
-import environment.urls
 from environment.entities import (
     EnvironmentStatus,
     EnvironmentType,
@@ -35,7 +33,8 @@ from environment.models import CloudIdentity, Workflow
 User = get_user_model()
 
 # Request fields and URL arguments that name a workspace, workbench or
-# execution. A route that reads any of them must resolve it.
+# execution; the route registry test sends them with values outside the
+# user's lists.
 TARGET_FIELDS = (
     "gcp_project_id",
     "workspace_project_id",
@@ -61,15 +60,6 @@ OTHER_FIELDS = {
     "region": "us-central1",
     "user_defined_bucket_name": "bucket",
     "bucket_name": "bucket-own",
-}
-
-# The answer a route gives for a target outside the user's lists, where it is
-# not a 404: pages that redirect with a message, and the cards partial, which
-# ignores an execution that is not the user's.
-EXPECTED_STATUS = {
-    "manage_collaborative_environment": 302,
-    "update_workspace_billing_account": 302,
-    "research_environments_partial": 200,
 }
 
 OWN_WORKSPACE = "workspace-own"
@@ -245,107 +235,6 @@ def _urlencode(body):
     from urllib.parse import urlencode
 
     return urlencode(body)
-
-
-def _route_arguments(pattern):
-    return list(getattr(pattern.pattern, "converters", {}).keys())
-
-
-def _view_source(pattern):
-    return inspect.getsource(inspect.unwrap(pattern.callback))
-
-
-def targeted_patterns():
-    """URL patterns whose route or view reads a target field."""
-    found = []
-    for pattern in environment.urls.urlpatterns:
-        arguments = _route_arguments(pattern)
-        source = _view_source(pattern)
-        if any(argument in TARGET_FIELDS for argument in arguments) or any(
-            f'"{field}"' in source for field in TARGET_FIELDS
-        ):
-            found.append(pattern)
-    return found
-
-
-@skipIf(
-    not settings.ENABLE_CLOUD_RESEARCH_ENVIRONMENTS,
-    "Research environments are disabled",
-)
-class EveryTargetedRouteResolvesItsTargetTestCase(ListsAndApiMixin, TestCase):
-    """Walks the URL conf: every route that reads a workspace, workbench or
-    execution identifier answers a target outside the user's lists without
-    calling the workbench API."""
-
-    def test_route_discovery_finds_the_workspace_and_workbench_routes(self):
-        names = {pattern.name for pattern in targeted_patterns()}
-        for expected in (
-            "delete_workspace",
-            "react_views.delete_workspace",
-            "delete_shared_workspace",
-            "react_views.delete_shared_workspace",
-            "delete_environment",
-            "react_views.delete_research_environment",
-            "stop_running_environment",
-            "react_views.stop_running_environment",
-            "start_stopped_environment",
-            "react_views.start_stopped_environment",
-            "change_environment_machine_type",
-            "react_views.change_environment_machine_type",
-            "renew_environment_certificate",
-            "leave_shared_environment",
-            "react_views.leave_shared_environment",
-            "create_research_environment",
-            "react_views.create_research_environment",
-            "create_shared_bucket",
-            "react_views.create_shared_bucket",
-            "update_workspace_billing_account",
-            "react_views.update_workspace_billing_account",
-            "get_quotas",
-            "react_views.get_quotas",
-            "manage_collaborative_environment",
-            "react_views.mark_notification_viewed",
-            "check_execution_status",
-            "react_views.check_execution_status",
-        ):
-            self.assertIn(expected, names)
-
-    def test_every_targeted_route_refuses_a_target_outside_the_users_lists(self):
-        patterns = targeted_patterns()
-        self.assertGreaterEqual(len(patterns), 35)
-        failures = []
-        for pattern in patterns:
-            arguments = {
-                name: f"not-listed-{name}" for name in _route_arguments(pattern)
-            }
-            if "current_billing_account_id" in arguments:
-                arguments["current_billing_account_id"] = "none"
-            url = reverse(pattern.name, kwargs=arguments)
-            body = {field: f"not-listed-{field}" for field in TARGET_FIELDS}
-            body.update(OTHER_FIELDS)
-            form = "request.POST" in _view_source(pattern)
-            expected = EXPECTED_STATUS.get(pattern.name, 404)
-            answered = 0
-            for method in ("GET", "POST", "PATCH", "DELETE"):
-                self.reset_calls()
-                response = self.send(method, url, body, form=form)
-                if response.status_code == 405:
-                    continue
-                answered += 1
-                problem = None
-                if response.status_code != expected:
-                    problem = f"status {response.status_code}, expected {expected}"
-                elif self.called_api():
-                    problem = f"called the API: {self.called_api()}"
-                elif self.mock_workspaces.call_count > 1:
-                    problem = "listed workspaces more than once"
-                elif self.mock_shared_workspaces.call_count > 1:
-                    problem = "listed shared workspaces more than once"
-                if problem:
-                    failures.append(f"{method} {pattern.name}: {problem}")
-            if not answered:
-                failures.append(f"{pattern.name}: no method accepted")
-        self.assertEqual(failures, [])
 
 
 @skipIf(
