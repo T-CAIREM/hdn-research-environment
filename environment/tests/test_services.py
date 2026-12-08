@@ -1,4 +1,6 @@
 import uuid
+
+import requests
 from datetime import timedelta
 from unittest import skipIf
 from unittest.mock import MagicMock, patch, Mock
@@ -27,6 +29,7 @@ from environment.exceptions import (
     GetBillingAccountsListFailed,
     InvitationNotAvailable,
     InvitedUserIsAccountOwner,
+    WorkbenchCollaborationUnavailable,
     PublishedProjectAccessFailed,
 )
 from environment.models import (
@@ -64,6 +67,7 @@ from environment.services import (
     draft_upload_agreement_accepted,
     resolve_selectable_project,
     get_workbench_collaborators,
+    get_workbench_notifications,
     add_workbench_collaborator,
     remove_workbench_collaborator,
 )
@@ -680,27 +684,30 @@ class RevokeBucketSharingTestCase(TestCase):
             "abc", "abc@healthdatanexus.ai", "bar"
         )
 
-    @patch("environment.api.revoke_shared_bucket_access")
-    @patch("environment.models.BucketSharingInvite.objects.select_related")
-    def test_revokes_access_from_user(
-        self, mock_select_related, mock_api_revoke_shared_bucket_access
-    ):
-        mock_invite = Mock(spec=BucketSharingInvite)
-        mock_invite.owner = self.user
-        mock_invite.user = self.user2
-        mock_invite.is_consumed = True
-        mock_invite.bucket_id = "bucket-123"
-        mock_select_related.return_value.get.return_value = mock_invite
-        mock_api_revoke_shared_bucket_access.return_value = ""
-
-        revoke_shared_bucket_access(1)
-
-        mock_select_related.assert_called_once_with(
-            "owner__cloud_identity", "user__cloud_identity"
+    def make_invite(self, consumed=True):
+        return BucketSharingInvite.objects.create(
+            owner=self.user,
+            user=self.user2,
+            user_contact_email=self.user2.email,
+            shared_bucket_name="bucket-123",
+            shared_workspace_name="sharing-123",
+            is_consumed=consumed,
         )
-        mock_select_related.return_value.get.assert_called_once_with(pk=1)
-        mock_invite.save.assert_called_once()
-        self.assertTrue(mock_invite.is_revoked)
+
+    @patch("environment.api.revoke_shared_bucket_access")
+    def test_revokes_access_from_user(self, mock_api_revoke_shared_bucket_access):
+        mock_api_revoke_shared_bucket_access.return_value = Mock(ok=True)
+        invite = self.make_invite()
+
+        revoke_shared_bucket_access(invite.pk)
+
+        mock_api_revoke_shared_bucket_access.assert_called_once_with(
+            owner_email=self.user.cloud_identity.email,
+            user_email=self.user2.cloud_identity.email,
+            bucket_name="bucket-123",
+        )
+        invite.refresh_from_db()
+        self.assertTrue(invite.is_revoked)
 
 
 class CreateSharedWorkspaceTestCase(TestCase):
@@ -1048,37 +1055,38 @@ class GetWorkbenchCollaboratorsTestCase(TestCase):
         )
 
     @patch("environment.api.get_workbench_collaborators")
-    def test_returns_empty_list_and_logs_on_api_error(
+    def test_an_error_answer_is_raised_not_returned_as_empty(
         self, mock_get_workbench_collaborators
     ):
-        mock_response = Mock()
-        mock_response.ok = False
-        mock_response.json.return_value = {"error": "Something broke"}
-        mock_get_workbench_collaborators.return_value = mock_response
+        for ok, payload in (
+            (False, {"error": "Something broke"}),
+            (False, ValueError("invalid JSON")),
+            (True, {"unexpected": []}),
+            (True, ["not", "an", "object"]),
+        ):
+            mock_response = Mock()
+            mock_response.ok = ok
+            mock_response.status_code = 200 if ok else 500
+            if isinstance(payload, Exception):
+                mock_response.json.side_effect = payload
+            else:
+                mock_response.json.return_value = payload
+            mock_get_workbench_collaborators.return_value = mock_response
+            with self.assertRaises(WorkbenchCollaborationUnavailable):
+                get_workbench_collaborators(
+                    workspace_project_id="proj-abc",
+                    service_account_name="sa-abc",
+                )
 
-        result = get_workbench_collaborators(
-            workspace_project_id="proj-abc",
-            service_account_name="sa-abc",
-        )
-
-        self.assertEqual(result, [])
-
-    @patch("environment.services.logger")
-    @patch("environment.api.get_workbench_collaborators")
-    def test_returns_empty_list_when_invalid_json(
-        self, mock_get_workbench_collaborators, mock_logger
-    ):
-        mock_response = Mock()
-        mock_response.ok = False
-        mock_response.json.side_effect = ValueError("invalid JSON")
-        mock_get_workbench_collaborators.return_value = mock_response
-
-        result = get_workbench_collaborators(
-            workspace_project_id="proj-abc",
-            service_account_name="sa-abc",
-        )
-
-        self.assertEqual(result, [])
+    @patch(
+        "environment.api.get_workbench_notifications",
+        side_effect=requests.exceptions.ConnectionError(),
+    )
+    def test_notifications_that_cannot_be_read_are_raised(self, _mock):
+        with self.assertRaises(WorkbenchCollaborationUnavailable):
+            get_workbench_notifications(
+                workspace_project_id="proj-abc", service_account_name="sa-abc"
+            )
 
 
 class AddWorkbenchCollaboratorTestCase(TestCase):

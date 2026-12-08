@@ -37,6 +37,8 @@ from environment.exceptions import (
     InvitedUserIsAccountOwner,
     RenewEnvironmentCertificateFailed,
     UpdateWorkspaceBillingAccountFailed,
+    WorkbenchCollaborationUnavailable,
+    AccessRevocationFailed,
 )
 
 from environment.forms import (
@@ -519,7 +521,10 @@ def manage_billing_account(request, billing_account_id):
                 owner, billing_account_id, share_id
             ):
                 raise Http404()
-            services.revoke_billing_account_access(share_id)
+            try:
+                services.revoke_billing_account_access(share_id)
+            except AccessRevocationFailed as error:
+                messages.error(request, str(error))
             return redirect(request.path)
 
     billing_account_shares = services.get_owned_shares_of_billing_account(
@@ -621,7 +626,10 @@ def manage_shared_bucket(request, shared_workspace_name, shared_bucket_name):
             share_id = request.POST.get("share_id")
             if not services.is_owned_bucket_share(owner, shared_bucket_name, share_id):
                 raise Http404()
-            services.revoke_shared_bucket_access(share_id)
+            try:
+                services.revoke_shared_bucket_access(share_id)
+            except AccessRevocationFailed as error:
+                messages.error(request, str(error))
             return redirect(request.path)
 
     bucket_shares = services.get_owned_shares_of_bucket(
@@ -919,12 +927,21 @@ def manage_collaborative_environment(
         elif action == "mark_notification_viewed":
             notification_id = request.POST.get("notification_id")
             if notification_id:
-                if not services.is_workbench_notification(
-                    workspace_project_id,
-                    service_account_name,
-                    notification_id,
-                    user=request.user,
-                ):
+                try:
+                    is_own = services.is_workbench_notification(
+                        workspace_project_id,
+                        service_account_name,
+                        notification_id,
+                        user=request.user,
+                    )
+                except WorkbenchCollaborationUnavailable as error:
+                    if request.headers.get("X-Requested-With") == "XMLHttpRequest":
+                        return JsonResponse(
+                            {"success": False, "error": str(error)}, status=503
+                        )
+                    messages.error(request, str(error))
+                    return redirect(request.path)
+                if not is_own:
                     raise Http404()
                 success = services.mark_notification_as_viewed(
                     notification_id, user=request.user
@@ -943,19 +960,29 @@ def manage_collaborative_environment(
                 return JsonResponse({"success": success})
             return redirect(request.path)
 
-    collaborators = services.get_workbench_collaborators(
-        workspace_project_id=workspace_project_id,
-        service_account_name=service_account_name,
-        user=request.user,
-    )
+    collaborators, collaborators_error = [], None
+    try:
+        collaborators = services.get_workbench_collaborators(
+            workspace_project_id=workspace_project_id,
+            service_account_name=service_account_name,
+            user=request.user,
+        )
+    except WorkbenchCollaborationUnavailable as error:
+        collaborators_error = str(error)
 
-    notifications = services.get_workbench_notifications(
-        workspace_project_id=workspace_project_id,
-        service_account_name=service_account_name,
-        user=request.user,
-    )
+    notifications, notifications_error = [], None
+    try:
+        notifications = services.get_workbench_notifications(
+            workspace_project_id=workspace_project_id,
+            service_account_name=service_account_name,
+            user=request.user,
+        )
+    except WorkbenchCollaborationUnavailable as error:
+        notifications_error = str(error)
 
     context = {
+        "collaborators_error": collaborators_error,
+        "notifications_error": notifications_error,
         "workspace_project_id": workspace_project_id,
         "environment_name": workbench.gcp_identifier,
         "collaborators": collaborators,

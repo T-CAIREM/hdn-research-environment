@@ -30,7 +30,17 @@ class BillingSharingFailed(Exception):
     pass
 
 
-class BillingAccessRevokationFailed(Exception):
+class AccessRevocationFailed(Exception):
+    """The access an invite granted was not removed; the invite stays active
+    so the revocation can be tried again. The message is for the user;
+    status_code is the HTTP status a JSON view answers with."""
+
+    def __init__(self, message="", status_code=503):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class BillingAccessRevokationFailed(AccessRevocationFailed):
     pass
 
 
@@ -74,8 +84,12 @@ class BucketSharingFailed(Exception):
     pass
 
 
-class BucketAccessRevokationFailed(Exception):
+class BucketAccessRevokationFailed(AccessRevocationFailed):
     pass
+
+
+class WorkbenchCollaborationUnavailable(Exception):
+    """A workbench's collaborators or notifications could not be read."""
 
 
 class GetWorkflowFailed(Exception):
