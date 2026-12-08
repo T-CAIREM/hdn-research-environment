@@ -20,7 +20,8 @@
         <button
           type="button"
           class="btn btn-sm m-1 btn-danger environment-action-button inside-modal-button shared-bucket-destroy"
-          onclick="deleteGroup('{{ cloud_group_name }}')"
+          data-group-name="{{ cloud_group_name }}"
+          onclick="deleteGroup(this.dataset.groupName)"
         >
           Yes
         </button>

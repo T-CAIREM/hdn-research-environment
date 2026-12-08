@@ -46,7 +46,7 @@
                   Service issues detected. Please contact <a href="mailto:{{ environment_config.support_email }}">{{ environment_config.support_email }}</a> for assistance.
                 </div>
               {% else %}
-                <button id="upload-files-finish" type="button" data-dismiss="modal" class="btn btn-secondary" onclick="return navigateSharedBucketDir('{{ subdir }}')">Finish</button>
+                <button id="upload-files-finish" type="button" data-dismiss="modal" class="btn btn-secondary" onclick="return navigateSharedBucketDir(sharedBucketFilesConfig().currentDir)">Finish</button>
               {% endif %}
           </div>
       </div>
@@ -72,7 +72,7 @@
                 Service issues detected. Please contact <a href="mailto:{{ environment_config.support_email }}">{{ environment_config.support_email }}</a> for assistance.
               </div>
             {% else %}
-              <button id="create-folder-button-submit" class="btn btn-success" name="create_folder" onclick="createSharedBucketDir('{{ current_dir_path }}')" data-dismiss="modal"><i class="fa fa-folder-open"></i> Create Folder</button>
+              <button id="create-folder-button-submit" class="btn btn-success" name="create_folder" onclick="createSharedBucketDir(sharedBucketFilesConfig().currentDir)" data-dismiss="modal"><i class="fa fa-folder-open"></i> Create Folder</button>
               <button type="button" class="btn btn-secondary" data-dismiss="modal">Close</button>
             {% endif %}
           </div>
@@ -99,7 +99,7 @@
                 Service issues detected. Please contact <a href="mailto:{{ environment_config.support_email }}">{{ environment_config.support_email }}</a> for assistance.
               </div>
             {% else %}
-              <button id="delete-items-button-submit" class="btn btn-danger" name="delete_items" onclick="deleteSharedBucketItems('{{ current_dir_path }}')" data-dismiss="modal"><i class="fa fa-trash-alt"></i> Delete Items</button>
+              <button id="delete-items-button-submit" class="btn btn-danger" name="delete_items" onclick="deleteSharedBucketItems(sharedBucketFilesConfig().currentDir)" data-dismiss="modal"><i class="fa fa-trash-alt"></i> Delete Items</button>
               <button type="button" class="btn btn-secondary" data-dismiss="modal">Close</button>
             {% endif %}
           </div>

@@ -1418,6 +1418,31 @@ def get_shared_bucket_content(
     return deserialize_shared_bucket_objects(data)
 
 
+# The longest object name Cloud Storage accepts, in bytes.
+MAX_BUCKET_OBJECT_NAME_BYTES = 1024
+
+
+def parse_bucket_folder(path) -> Optional[str]:
+    """A folder of a shared bucket, as the file manager sends it.
+
+    The top level is "" (or no value). Any other folder is a prefix as the
+    bucket listing returns it: it ends with "/", has no "." or ".." segment
+    and no control character, and fits an object name. Returns the folder,
+    or None when the value is not one.
+    """
+    if path is None or path == "":
+        return ""
+    if not isinstance(path, str) or not path.endswith("/"):
+        return None
+    if len(path.encode("utf-8")) > MAX_BUCKET_OBJECT_NAME_BYTES:
+        return None
+    if any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in path):
+        return None
+    if any(segment in (".", "..") for segment in path[:-1].split("/")):
+        return None
+    return path
+
+
 @handle_api_error(
     "Shared Bucket Directory Creation",
     CreateSharedBucketDirectoryFailed,

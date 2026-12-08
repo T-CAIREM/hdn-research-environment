@@ -656,7 +656,9 @@ def generate_signed_url(request, bucket_name):
 @cloud_identity_required
 @session_user_only
 def get_shared_bucket_content(request, bucket_name):
-    subdir = request.GET.get("subdir")
+    subdir = services.parse_bucket_folder(request.GET.get("subdir"))
+    if subdir is None:
+        return JsonResponse({"error": "Invalid folder."}, status=400)
     user = request.user
     bucket_content = services.get_shared_bucket_content(
         bucket_name=bucket_name, subdir=subdir, user=user
@@ -706,9 +708,12 @@ def export_shared_bucket_file(request, bucket_name):
 def create_shared_bucket_directory(request, bucket_name):
     data = json.loads(request.body)
     user = request.user
+    parent_path = services.parse_bucket_folder(data.get("parent_path"))
+    if parent_path is None:
+        return JsonResponse({"error": "Invalid folder."}, status=400)
     services.create_shared_bucket_directory(
         bucket_name=bucket_name,
-        parent_path=data["parent_path"],
+        parent_path=parent_path,
         directory_name=data["directory_name"],
         user=user,
     )

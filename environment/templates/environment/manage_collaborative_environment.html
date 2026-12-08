@@ -141,6 +141,7 @@
 
     const addCollaboratorForm = document.getElementById('add-collaborator-form');
     const organizationDomain = addCollaboratorForm.dataset.organizationDomain;
+    const csrfToken = addCollaboratorForm.querySelector('input[name=csrfmiddlewaretoken]').value;
     const emailInput = document.getElementById('collaborator_email');
     const emailValidationError = document.getElementById('email-validation-error');
     const notificationBadge = document.getElementById('notification-badge');
@@ -182,7 +183,7 @@
         this.style.background = 'transparent';
 
         const formData = new FormData();
-        formData.append('csrfmiddlewaretoken', '{{ csrf_token }}');
+        formData.append('csrfmiddlewaretoken', csrfToken);
         formData.append('action', 'mark_notification_viewed');
         formData.append('notification_id', notificationId);
 
@@ -212,7 +213,7 @@
       this.style.cursor = 'default';
 
       const formData = new FormData();
-      formData.append('csrfmiddlewaretoken', '{{ csrf_token }}');
+      formData.append('csrfmiddlewaretoken', csrfToken);
       formData.append('action', 'clear_all_notifications');
 
       fetch(window.location.href, {

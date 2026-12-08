@@ -10,6 +10,14 @@
 
 <div id="forms-and-panel">
     {% csrf_token %}
+    {# Values the scripts below need. They are read from these attributes, never written into the scripts. #}
+    <div id="shared-bucket-files-config" hidden
+         data-current-dir="{{ current_dir_path|default_if_none:'' }}"
+         data-content-url="{% url 'get_shared_bucket_content' shared_bucket_name %}"
+         data-upload-url="{% url 'generate_bucket_signed_url' bucket_name=shared_bucket_name %}"
+         data-export-url="{% url 'export_shared_bucket_file' bucket_name=shared_bucket_name %}"
+         data-create-directory-url="{% url 'create_shared_bucket_directory' bucket_name=shared_bucket_name %}"
+         data-delete-url="{% url 'delete_shared_bucket_content' bucket_name=shared_bucket_name %}"></div>
     {% if can_write %}
       {% include "environment/bucket_files_form.html" %}
     {% else %}
@@ -40,7 +48,7 @@
         <tbody>
         {% if current_dir_path %}
           <tr class="parentdir">
-            <td><a href="#files-panel" onclick="return navigateSharedBucketDir('{{ parent_dir }}')">Parent Directory</a></td>
+            <td><a href="#files-panel" data-path="{{ parent_dir }}" onclick="return navigateSharedBucketDir(this.dataset.path)">Parent Directory</a></td>
             <td></td>
             <td></td>
             <td></td>
@@ -50,7 +58,7 @@
         {% for content in bucket_content %}
           {% if content.type == "directory" %}
             <tr class="subdir">
-              <td><a href="#files-panel" onclick="return navigateSharedBucketDir('{{ content.full_path }}')">{{ content.name }}</a></td>
+              <td><a href="#files-panel" data-path="{{ content.full_path }}" onclick="return navigateSharedBucketDir(this.dataset.path)">{{ content.name }}</a></td>
               <td></td>
               <td></td>
               <td></td>
@@ -109,9 +117,10 @@
                 };
             },
             accept: (file, done) => {
-                const payload = {size: file.size, filename: "{{ current_dir_path }}" + file.upload.filename, csrfmiddlewaretoken: "{{ csrf_token }}"};
+                const config = sharedBucketFilesConfig();
+                const payload = {size: file.size, filename: config.currentDir + file.upload.filename, csrfmiddlewaretoken: csrfToken()};
 
-                $.post("{% url 'generate_bucket_signed_url' bucket_name=shared_bucket_name %}", payload, "json")
+                $.post(config.uploadUrl, payload, "json")
                 .done(data => {
                   file.dynamicUploadUrl = data.signed_url;
                   done();
@@ -128,6 +137,16 @@
 
 </div>
   <script>
+  // Page values (URLs, current folder) come from #shared-bucket-files-config.
+  // Read them at call time: navigating replaces the panel and its config.
+  function sharedBucketFilesConfig() {
+    return document.getElementById("shared-bucket-files-config").dataset;
+  }
+
+  function csrfToken() {
+    return $("input[name=csrfmiddlewaretoken]").val();
+  }
+
   // Ask the workbench API (through the portal) for a download link to one
   // file. The file is checked and recorded first; a refusal is shown with the
   // reason. Same request pattern as the upload link above.
@@ -139,9 +158,9 @@
     const payload = {
       full_path: $button.attr("data-full-path"),
       generation: $button.attr("data-generation"),
-      csrfmiddlewaretoken: $("input[name=csrfmiddlewaretoken]").val(),
+      csrfmiddlewaretoken: csrfToken(),
     };
-    $.post("{% url 'export_shared_bucket_file' bucket_name=shared_bucket_name %}", payload, null, "json")
+    $.post(sharedBucketFilesConfig().exportUrl, payload, null, "json")
       .done(data => {
         window.location.href = data.signed_url;
       })
@@ -163,7 +182,7 @@
   // subdir is the full subdirectory
   function navigateSharedBucketDir(subdir) {
     $.ajax({
-            url: "{% url 'get_shared_bucket_content' shared_bucket_name %}",
+            url: sharedBucketFilesConfig().contentUrl,
             data: {'subdir': subdir},
             success: result => {
                 $("#forms-and-panel").html(result);
@@ -174,14 +193,14 @@
   function createSharedBucketDir(subdir) {
     $.ajax({
             type: "POST",
-            url: "{% url 'create_shared_bucket_directory' bucket_name=shared_bucket_name %}",
+            url: sharedBucketFilesConfig().createDirectoryUrl,
             data: JSON.stringify(
             {
               "directory_name": $("#create-directory-name-field").val(),
               "parent_path": subdir,
             }),
             beforeSend: function (xhr){
-               xhr.setRequestHeader('X-CSRFToken', $("input[name=csrfmiddlewaretoken]").val());
+               xhr.setRequestHeader('X-CSRFToken', csrfToken());
               },
             dataType: "json",
             contentType: "application/json",
@@ -196,9 +215,9 @@
   checked_checkboxes.each((index, item) => {
       $.ajax({
               type: "DELETE",
-              url: "{% url 'delete_shared_bucket_content' bucket_name=shared_bucket_name %}",
+              url: sharedBucketFilesConfig().deleteUrl,
               beforeSend: function (xhr){
-               xhr.setRequestHeader('X-CSRFToken', $("input[name=csrfmiddlewaretoken]").val());
+               xhr.setRequestHeader('X-CSRFToken', csrfToken());
               },
               data: JSON.stringify({"full_path": item.value}),
               dataType: "json",
