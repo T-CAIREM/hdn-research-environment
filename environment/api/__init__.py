@@ -86,8 +86,13 @@ def get_workspace_list(email: str) -> Request:
 
 
 @api_request
-def list_quotas_data(workspace_project_id: str) -> Request:
-    return Request("GET", url=f"/workspace/quotas/{workspace_project_id}")
+def list_quotas_data(
+    workspace_project_id: str, user_email: Optional[str] = None
+) -> Request:
+    params = {"user_email": user_email} if user_email else None
+    return Request(
+        "GET", url=f"/workspace/quotas/{workspace_project_id}", params=params
+    )
 
 
 @api_request
@@ -220,8 +225,9 @@ def renew_environment_certificate(
 
 
 @api_request
-def get_workflow(workflow_id: str) -> Request:
-    return Request("GET", url=f"/workflow/{workflow_id}")
+def get_workflow(workflow_id: str, user_email: Optional[str] = None) -> Request:
+    params = {"user_email": user_email} if user_email else None
+    return Request("GET", url=f"/workflow/{workflow_id}", params=params)
 
 
 @api_request
@@ -426,12 +432,16 @@ def remove_roles_from_cloud_group(group_name: str, role_list: list) -> Request:
 
 @api_request
 def update_workspace_billing_account(
-    workspace_project_id: str, billing_account_id: str
+    workspace_project_id: str,
+    billing_account_id: str,
+    user_email: Optional[str] = None,
 ) -> Request:
     json = {
         "workspace_project_id": workspace_project_id,
         "billing_account_id": billing_account_id,
     }
+    if user_email:
+        json["user_email"] = user_email
     return Request("POST", url="/workspace/update_billing", json=json)
 
 

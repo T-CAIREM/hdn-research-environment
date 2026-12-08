@@ -749,7 +749,7 @@ class WorkspaceBillingOwnershipTestCase(TestCase):
             {"workspace_project_id": OWNER_WORKSPACE, "billing_account_id": "acc"},
         )
         self.assertEqual(response.status_code, 302)
-        mock_update.assert_called_once_with("others-workspace", "acc")
+        mock_update.assert_called_once_with("others-workspace", "acc", user=self.other)
 
 
 @skipIf(

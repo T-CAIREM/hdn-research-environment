@@ -515,7 +515,9 @@ class WorkspaceActionsTestCase(ListsAndApiMixin, TestCase):
             )
         )
         self.assertEqual(response.status_code, 200)
-        self.api_calls["list_quotas_data"].assert_called_once_with(OWN_WORKSPACE)
+        self.api_calls["list_quotas_data"].assert_called_once_with(
+            OWN_WORKSPACE, user_email="member@cloud.example.com"
+        )
 
     def test_owner_of_a_sharing_workspace_changes_its_billing(self):
         self.api_returns("update_workspace_billing_account", {})
@@ -529,7 +531,7 @@ class WorkspaceActionsTestCase(ListsAndApiMixin, TestCase):
         )
         self.assertEqual(response.status_code, 200)
         self.api_calls["update_workspace_billing_account"].assert_called_once_with(
-            OWN_SHARED_WORKSPACE, "billing-own"
+            OWN_SHARED_WORKSPACE, "billing-own", user_email="member@cloud.example.com"
         )
 
     def test_billing_of_a_workspace_the_user_collaborates_on_is_not_changed(self):
@@ -774,6 +776,9 @@ class ExecutionStatusTestCase(ListsAndApiMixin, TestCase):
             {"execution_resource_name": "own-execution"},
         )
         self.assertEqual(response.json(), {"finished": True})
+        self.api_calls["get_workflow"].assert_called_once_with(
+            "own-execution", user_email="member@cloud.example.com"
+        )
         self.assertFalse(
             Workflow.objects.get(execution_resource_name="own-execution").in_progress
         )
@@ -917,3 +922,53 @@ class OwnershipLookupTestCase(TestCase):
         for name in ("theirs", "absent", "", None, ["mine"]):
             with self.assertRaises(ownership.TargetNotFound):
                 ownership.execution(self.request, name)
+
+
+class ActingUserOnApiRequestsTestCase(TestCase):
+    """The acting user's email goes with the quota, billing and workflow
+    requests, so the workbench API can check ownership as well."""
+
+    def test_request_shapes(self):
+        from environment.api import (
+            get_workflow,
+            list_quotas_data,
+            update_workspace_billing_account,
+        )
+
+        sent = []
+
+        def capture(prepared, timeout):
+            sent.append(prepared)
+            return MagicMock(ok=True)
+
+        with patch("environment.api.decorators._apply_api_credentials"), patch(
+            "environment.api.decorators.Session.send", side_effect=capture
+        ):
+            list_quotas_data("workspace-1", user_email="member@cloud.example.com")
+            get_workflow("workflow-1", user_email="member@cloud.example.com")
+            update_workspace_billing_account(
+                "workspace-1", "billing-1", user_email="member@cloud.example.com"
+            )
+            list_quotas_data("workspace-1")
+            update_workspace_billing_account("workspace-1", "billing-1")
+
+        self.assertTrue(
+            sent[0].url.endswith(
+                "/workspace/quotas/workspace-1?user_email=member%40cloud.example.com"
+            )
+        )
+        self.assertTrue(
+            sent[1].url.endswith(
+                "/workflow/workflow-1?user_email=member%40cloud.example.com"
+            )
+        )
+        self.assertEqual(
+            json.loads(sent[2].body),
+            {
+                "workspace_project_id": "workspace-1",
+                "billing_account_id": "billing-1",
+                "user_email": "member@cloud.example.com",
+            },
+        )
+        self.assertTrue(sent[3].url.endswith("/workspace/quotas/workspace-1"))
+        self.assertNotIn("user_email", json.loads(sent[4].body))

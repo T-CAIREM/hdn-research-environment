@@ -1129,12 +1129,18 @@ def get_workspaces_list(user: User) -> Iterable[ResearchWorkspace]:
 @handle_api_error(
     "Quotas Data Retrieval",
     GetAvailableEnvironmentsFailed,
-    lambda workspace_project_id: {
+    lambda workspace_project_id, user=None: {
         "workspace_project_id": workspace_project_id,
     },
 )
-def list_quotas_data(workspace_project_id: str) -> Iterable[QuotaInfo]:
-    response = api.list_quotas_data(workspace_project_id)
+def list_quotas_data(
+    workspace_project_id: str, user: Optional[User] = None
+) -> Iterable[QuotaInfo]:
+    """The workspace's quotas; with `user`, the API checks that user owns it."""
+    response = api.list_quotas_data(
+        workspace_project_id,
+        user_email=user.cloud_identity.email if user is not None else None,
+    )
     data = validated_json(response, expect=dict)
     return deserialize_quotas(data)
 
@@ -1442,12 +1448,16 @@ def get_owned_shares_of_bucket(owner: User, shared_bucket_name: str):
 @handle_api_error(
     "Workflow Retrieval",
     GetWorkflowFailed,
-    lambda execution_resource_name: {
+    lambda execution_resource_name, user=None: {
         "execution_resource_name": execution_resource_name
     },
 )
-def get_execution(execution_resource_name) -> ApiWorkflow:
-    response = api.get_workflow(execution_resource_name)
+def get_execution(execution_resource_name, user: Optional[User] = None) -> ApiWorkflow:
+    """A workflow's state; with `user`, the API checks it was started for them."""
+    response = api.get_workflow(
+        execution_resource_name,
+        user_email=user.cloud_identity.email if user is not None else None,
+    )
     data = validated_json(response)
     if data:
         return deserialize_workflow_details(data)
@@ -1709,16 +1719,20 @@ def get_datasets_monitoring_data() -> Iterable[DatasetsMonitoringEntry]:
 @handle_api_error(
     "Workspace Billing Account Update",
     UpdateWorkspaceBillingAccountFailed,
-    lambda workspace_project_id, billing_account_id: {
+    lambda workspace_project_id, billing_account_id, user=None: {
         "workspace_project_id": workspace_project_id,
         "billing_account_id": billing_account_id,
     },
 )
 def update_workspace_billing_account(
-    workspace_project_id: str, billing_account_id: str
+    workspace_project_id: str, billing_account_id: str, user: Optional[User] = None
 ):
+    """With `user`, the API checks that user owns the workspace and holds a
+    role on the billing account."""
     response = api.update_workspace_billing_account(
-        workspace_project_id, billing_account_id
+        workspace_project_id,
+        billing_account_id,
+        user_email=user.cloud_identity.email if user is not None else None,
     )
     return response
 

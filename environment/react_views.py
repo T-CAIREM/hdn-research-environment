@@ -777,6 +777,7 @@ def update_workspace_billing_account(request):
         services.update_workspace_billing_account(
             form.cleaned_data["workspace_project_id"],
             form.cleaned_data["billing_account_id"],
+            user=user,
         )
     return HttpResponse(status=200)
 
@@ -788,7 +789,9 @@ def update_workspace_billing_account(request):
 @ownership.json_target_errors
 def get_quotas(request, workspace_project_id):
     workspace = ownership.workspace(request, workspace_project_id, role=ownership.OWNER)
-    quotas_data_list = services.list_quotas_data(workspace.gcp_project_id)
+    quotas_data_list = services.list_quotas_data(
+        workspace.gcp_project_id, user=request.user
+    )
 
     return JsonResponse({"quotas": serializers.serialize_quotas(quotas_data_list)})
 
@@ -998,7 +1001,7 @@ def search_users_by_cloud_email(request):
 def check_execution_status(request):
     workflow = ownership.execution(request, request.GET.get("execution_resource_name"))
     execution = services.get_execution(
-        execution_resource_name=workflow.execution_resource_name
+        execution_resource_name=workflow.execution_resource_name, user=request.user
     )
     finished = execution.status != WorkflowStatus.IN_PROGRESS
     if finished:

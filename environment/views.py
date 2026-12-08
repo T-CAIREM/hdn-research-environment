@@ -222,7 +222,7 @@ def research_environments_partial(request):
         except ownership.TargetNotFound:
             execution_resource_name = None
     if execution_resource_name:
-        workflow = services.get_execution(execution_resource_name)
+        workflow = services.get_execution(execution_resource_name, user=request.user)
         success = workflow.status == WorkflowStatus.SUCCESS
         workflow_state_context = {
             "recent_workflow": workflow,
@@ -1008,7 +1008,7 @@ def delete_shared_bucket(request):
 def check_execution_status(request):
     workflow = ownership.execution(request, request.GET.get("execution_resource_name"))
     execution = services.get_execution(
-        execution_resource_name=workflow.execution_resource_name
+        execution_resource_name=workflow.execution_resource_name, user=request.user
     )
     finished = execution.status != WorkflowStatus.IN_PROGRESS
     if finished:
@@ -1117,7 +1117,9 @@ def get_quotas(request, workspace_project_id):
     workspace_project_id = ownership.workspace(
         request, workspace_project_id, role=ownership.OWNER
     ).gcp_project_id
-    quotas_data_list = services.list_quotas_data(workspace_project_id)
+    quotas_data_list = services.list_quotas_data(
+        workspace_project_id, user=request.user
+    )
     context = {"quotas": quotas_data_list, "workspace_project_id": workspace_project_id}
 
     return render(request, "environment/quotas_list.html", context, status=200)
@@ -1367,6 +1369,7 @@ def update_workspace_billing_account(
             services.update_workspace_billing_account(
                 form.cleaned_data["workspace_project_id"],
                 form.cleaned_data["billing_account_id"],
+                user=request.user,
             )
             messages.success(
                 request,
