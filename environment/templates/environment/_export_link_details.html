@@ -1,0 +1,22 @@
+{% comment %}
+  A download link with its lifetime and checksums. Expects link (ExportLink),
+  size_text, lifetime_text and expires_at (services/export_requests.describe_link).
+{% endcomment %}
+<dl class="row" id="export-link-details">
+  {% if link.filename %}<dt class="col-sm-3">File</dt><dd class="col-sm-9">{{ link.filename }}</dd>{% endif %}
+  {% if size_text %}<dt class="col-sm-3">Size</dt><dd class="col-sm-9">{{ size_text }}</dd>{% endif %}
+  <dt class="col-sm-3">Link valid</dt>
+  <dd class="col-sm-9">
+    {% if expires_at %}until {{ expires_at|date:"j M Y, H:i T" }}{% endif %}
+    {% if lifetime_text %}({{ lifetime_text }} from when it was issued){% endif %}
+  </dd>
+  {% if link.md5_hash %}<dt class="col-sm-3">MD5 (base64)</dt><dd class="col-sm-9"><code>{{ link.md5_hash }}</code></dd>{% endif %}
+  {% if link.crc32c %}<dt class="col-sm-3">CRC32C (base64)</dt><dd class="col-sm-9"><code>{{ link.crc32c }}</code></dd>{% endif %}
+</dl>
+<p>
+  <a class="btn btn-primary" id="export-link-download" href="{{ link.signed_url }}" rel="noreferrer noopener">Download</a>
+</p>
+<div class="form-group">
+  <label for="export-link-url">Link for a download tool</label>
+  <input id="export-link-url" class="form-control" type="text" readonly value="{{ link.signed_url }}">
+</div>

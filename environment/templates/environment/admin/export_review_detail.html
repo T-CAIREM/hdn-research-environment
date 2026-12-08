@@ -10,7 +10,26 @@
     {% if error %}
       <div class="alert alert-danger" role="alert">{{ error }}</div>
     {% else %}
-      {% with record=request_info.record %}
+      {% with record=request_info.record coverage=request_info.coverage %}
+      {% if coverage.partial %}
+        <div class="alert alert-warning" role="alert" id="export-review-partial">
+          <h5 class="alert-heading">Only partly checked automatically</h5>
+          <p class="mb-1">The automatic checks did not read all of this file. Inspect the copy before releasing it.</p>
+          {% if coverage.payload_text %}<p class="mb-1">Numeric payload read: {{ coverage.payload_text }}.</p>{% endif %}
+          {% if coverage.unchecked %}
+            <p class="mb-0">Not read by the checks:</p>
+            <ul class="mb-0">
+              {% for part in coverage.unchecked %}<li>{{ part }}</li>{% endfor %}
+            </ul>
+          {% endif %}
+        </div>
+      {% elif coverage.fully_checked %}
+        <div class="alert alert-success" role="status" id="export-review-full">The automatic checks read all of this file.</div>
+      {% else %}
+        <div class="alert alert-secondary" role="status" id="export-review-coverage-unknown">
+          The record does not say how much of this file the automatic checks read.
+        </div>
+      {% endif %}
       <dl class="row" id="export-review-record">
         <dt class="col-sm-3">State</dt><dd class="col-sm-9">{{ request_info.state_label }}</dd>
         <dt class="col-sm-3">Requester</dt><dd class="col-sm-9">{{ record.user_email }}</dd>
@@ -30,7 +49,7 @@
         <dd class="col-sm-9">
           {% for key, value in record.check_summary.items %}{{ key }}: {{ value }}{% if not forloop.last %}; {% endif %}{% endfor %}
         </dd>
-        <dt class="col-sm-3">Requester history</dt>
+        <dt class="col-sm-3">Requester history (30 days)</dt>
         <dd class="col-sm-9">
           {% for key, value in record.history.items %}{{ key }}: {{ value }}{% if not forloop.last %}; {% endif %}{% endfor %}
         </dd>
@@ -41,11 +60,11 @@
         <table class="table table-sm" id="export-review-actions">
           <thead><tr><th>When</th><th>Who</th><th>Action</th><th>Reason</th><th>Note</th></tr></thead>
           <tbody>
-          {% for action in record.actions %}
+          {% for action in request_info.actions %}
             <tr>
               <td>{{ action.at|date:"j M Y, H:i"|default:"" }}</td>
               <td>{{ action.actor|default:"" }}</td>
-              <td>{{ action.action|default:"" }}</td>
+              <td>{{ action.label|default:"" }}</td>
               <td>{{ action.deny_reason|default:"" }}</td>
               <td>{{ action.note|default:"" }}</td>
             </tr>
@@ -59,7 +78,7 @@
       <form method="post" action="{% url 'export_review_inspect' export_id=record.export_id %}" class="mb-3">
         {% csrf_token %}
         <button type="submit" class="btn btn-sm btn-secondary">Inspect file</button>
-        <small class="text-muted">Opens a short-lived link to the platform's copy; the link is recorded.</small>
+        <small class="text-muted">Shows a short-lived link to the platform's copy; every link issued is recorded.</small>
       </form>
 
       {% if record.state == "pending_release" %}

@@ -118,6 +118,11 @@ urlpatterns = [
         name="shared_bucket_export_requests",
     ),
     path(
+        "sharing/exports/<uuid:export_id>/status",
+        export_views.export_request_status,
+        name="shared_bucket_export_status",
+    ),
+    path(
         "sharing/exports/<uuid:export_id>/link",
         export_views.export_request_link,
         name="shared_bucket_export_link",

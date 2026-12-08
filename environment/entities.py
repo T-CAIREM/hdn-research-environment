@@ -227,6 +227,9 @@ class ExportSettings:
     allowed_extensions: List[str]
     max_bytes: int
     link_expiry_seconds: Optional[int] = None
+    # "hold_all" (every export waits for staff release) or "auto"; None when
+    # the API does not say. The portal follows each answer, not this value.
+    release_mode: Optional[str] = None
 
 
 @dataclass
@@ -237,6 +240,9 @@ class ExportLink:
     size: Optional[int] = None
     format: Optional[str] = None
     expires_in: Optional[int] = None
+    expires_at: Optional[datetime] = None
+    crc32c: Optional[str] = None
+    md5_hash: Optional[str] = None
 
 
 @dataclass
@@ -254,11 +260,12 @@ class ExportRefusal:
 
 @dataclass
 class ExportHeld:
-    """An export request that passed the checks and waits for (or has had)
-    staff release; it carries no link."""
+    """An export request that passed the checks and is being copied for
+    review, waits for staff release, or has been released; it carries no
+    link."""
 
     export_id: str
-    state: str  # "pending_release" or "released"
+    state: str  # "checking", "pending_release" or "released"
     filename: str
     size: Optional[int] = None
     format: Optional[str] = None

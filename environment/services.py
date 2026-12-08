@@ -101,6 +101,7 @@ from environment.models import (
     BucketSharingInvite,
     CloudGroup,
     CloudIdentity,
+    ExportRequestNotice,
     VMInstance,
     Workflow,
 )
@@ -2148,11 +2149,13 @@ def _parse_export_settings(data) -> Optional[ExportSettings]:
     if not isinstance(extensions, list) or not isinstance(max_bytes, int):
         return None
     expiry = data.get("link_expiry_seconds")
+    release_mode = data.get("release_mode")
     return ExportSettings(
         enabled=data.get("enabled") is True,
         allowed_extensions=[str(extension) for extension in extensions],
         max_bytes=max_bytes,
-        link_expiry_seconds=expiry if isinstance(expiry, int) else None,
+        link_expiry_seconds=expiry if isinstance(expiry, int) and expiry > 0 else None,
+        release_mode=release_mode if release_mode in ("hold_all", "auto") else None,
     )
 
 
@@ -2184,13 +2187,30 @@ def get_export_settings() -> ExportSettings:
     return export_settings
 
 
+def format_duration(seconds: Optional[int]) -> str:
+    """A short duration, e.g. "4 hours", "5 minutes" or "90 seconds"."""
+    if not isinstance(seconds, int) or seconds <= 0:
+        return ""
+    if seconds % 3600 == 0:
+        hours = seconds // 3600
+        return f"{hours} hour{'s' if hours != 1 else ''}"
+    if seconds >= 120:
+        minutes = round(seconds / 60)
+        return f"{minutes} minutes"
+    return f"{seconds} seconds"
+
+
 def export_help_context() -> dict:
-    """Template values for the download help line."""
+    """Template values for the download help line, as the API reports them:
+    formats, size cap and link lifetime in force, and whether downloads wait
+    for staff release."""
     export_settings = get_export_settings()
     return {
         "export_enabled": export_settings.enabled,
         "export_formats": ", ".join(export_settings.allowed_extensions),
         "export_max_size": format_byte_size(export_settings.max_bytes),
+        "export_link_lifetime": format_duration(export_settings.link_expiry_seconds),
+        "export_held": export_settings.release_mode == "hold_all",
     }
 
 
@@ -2396,17 +2416,12 @@ def request_shared_bucket_export(
 
     held = _held_export(response, data, full_path)
     if held is not None:
+        if held.state == "checking":
+            _remember_checking(user, held.export_id)
         return held
 
     if response.ok and data.get("signed_url"):
-        return ExportLink(
-            signed_url=data["signed_url"],
-            filename=data.get("filename") or full_path.rsplit("/", 1)[-1],
-            export_id=data.get("export_id"),
-            size=data.get("size"),
-            format=data.get("format"),
-            expires_in=data.get("expires_in"),
-        )
+        return export_link_from(data, full_path.rsplit("/", 1)[-1])
 
     code = data.get("error")
     if code not in EXPORT_REFUSAL_CODES:
@@ -2446,16 +2461,60 @@ def request_shared_bucket_export(
     )
 
 
-def _held_export(response, data: dict, full_path: str) -> Optional[ExportHeld]:
-    """An export request held for staff release (202 export_held) or already
-    released (200 export_released): no link in either."""
-    state = data.get("state")
-    if not response.ok or state not in ("pending_release", "released"):
+def export_link_from(data: dict, filename: str = "") -> ExportLink:
+    """A download link from the API's success body."""
+
+    def text(name):
+        value = data.get(name)
+        return value if isinstance(value, str) else None
+
+    def number(name):
+        value = data.get(name)
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    return ExportLink(
+        signed_url=data["signed_url"],
+        filename=text("filename") or filename,
+        export_id=text("export_id"),
+        size=number("size"),
+        format=text("format"),
+        expires_in=number("expires_in"),
+        expires_at=parse_api_datetime(data.get("expires_at")),
+        crc32c=text("crc32c"),
+        md5_hash=text("md5_hash"),
+    )
+
+
+def _remember_checking(user, export_id: str) -> None:
+    """Note that the user was told this request is being checked, so that a
+    later refusal (the copy for review failed) is told to them too."""
+    try:
+        ExportRequestNotice.objects.get_or_create(
+            user=user, export_id=export_id, state="checking"
+        )
+    except Exception:
+        logger.warning("Could not note an export request being checked", exc_info=True)
+
+
+def _export_uuid(value) -> Optional[str]:
+    try:
+        return str(uuid.UUID(str(value)))
+    except ValueError:
         return None
-    if not data.get("export_id"):
+
+
+def _held_export(response, data: dict, full_path: str) -> Optional[ExportHeld]:
+    """An export request being checked and copied for review (202
+    export_checking), held for staff release (202 export_held) or already
+    released (200 export_released): no link in any of them."""
+    state = data.get("state")
+    if not response.ok or state not in ("checking", "pending_release", "released"):
+        return None
+    export_id = _export_uuid(data.get("export_id"))
+    if export_id is None:
         return None
     return ExportHeld(
-        export_id=str(data["export_id"]),
+        export_id=export_id,
         state=state,
         filename=data.get("filename") or full_path.rsplit("/", 1)[-1],
         size=data.get("size") if isinstance(data.get("size"), int) else None,
@@ -2514,7 +2573,16 @@ def is_export_retryable(code, retry_after_seconds) -> bool:
     )
 
 
+CHECKING_MESSAGE = (
+    "The file passed the automatic checks and a copy is being made for review. "
+    "A large file can take a few hours. You can leave this page: the request "
+    "stays on your download requests."
+)
+
+
 def held_export_message(held: ExportHeld) -> str:
+    if held.state == "checking":
+        return CHECKING_MESSAGE
     if held.state == "released":
         return (
             "This file has already been released. Get the download link from "
@@ -2550,7 +2618,10 @@ def export_result_payload(result) -> Tuple[dict, int]:
                 result.hold_expires_at.isoformat() if result.hold_expires_at else None
             ),
             "message": held_export_message(result),
-        }, (202 if result.state == "pending_release" else 200)
+            "status_url": reverse(
+                "shared_bucket_export_status", kwargs={"export_id": result.export_id}
+            ),
+        }, (200 if result.state == "released" else 202)
     if isinstance(result, ExportLink):
         return {
             "signed_url": result.signed_url,

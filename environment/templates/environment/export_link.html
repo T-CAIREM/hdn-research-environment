@@ -1,0 +1,27 @@
+{% extends 'base.html' %}
+
+{% load static %}
+
+{% block local_css %}
+<link rel="stylesheet" type="text/css" href="{% static 'environment/css/environment-base.css' %}">
+{% endblock %}
+
+{% block title %}Download link{% endblock %}
+
+{% block content %}
+<div class="container">
+  <h3 class="mb-4 jumbotron">Download link</h3>
+  {% include "environment/_export_link_details.html" %}
+  <ul>
+    <li>The file comes straight from storage, not through the portal.</li>
+    <li>
+      While the link is valid, a broken download can be resumed: from the browser's download list, or with a download
+      tool that continues a partial file (for example <code>curl -C -</code> or <code>wget -c</code>). After it expires,
+      get a new link from your download requests.
+    </li>
+    <li>Compare the downloaded file with the checksums above.</li>
+    <li>Do not share the link: anyone who has it can download the file until it expires.</li>
+  </ul>
+  <a href="{% url 'shared_bucket_export_requests' %}" class="btn btn-secondary">Back to your download requests</a>
+</div>
+{% endblock %}

@@ -1,0 +1,17 @@
+{% extends "console/base_console.html" %}
+
+{% block title %}Inspect model export{% endblock %}
+
+{% block content %}
+<div class="card mb-3">
+  <div class="card-header">Inspect the review copy</div>
+  <div class="card-body">
+    <p>
+      A link to the platform's copy of the requested file. Start the download while the link is valid; a broken download
+      needs a new link. Every link issued is recorded in the request's action log.
+    </p>
+    {% include "environment/_export_link_details.html" %}
+    <a href="{% url 'export_review_detail' export_id=export_id %}">Back to the request</a>
+  </div>
+</div>
+{% endblock %}

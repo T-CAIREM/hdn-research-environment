@@ -30,7 +30,7 @@
             <th>Size</th>
             <th>Format</th>
             <th>Checks</th>
-            <th>Requester history</th>
+            <th>Requester history (30 days)</th>
             <th>Expires</th>
             <th></th>
           </tr>
@@ -45,6 +45,13 @@
             <td>{{ item.size_text }}</td>
             <td>{{ item.record.format|default:"" }}</td>
             <td>
+              {% if item.coverage.partial %}
+                <span class="badge badge-warning">Partly checked</span><br>
+              {% elif item.coverage.fully_checked %}
+                <span class="badge badge-success">Checked in full</span><br>
+              {% elif not item.coverage.known %}
+                <span class="badge badge-secondary">Coverage not reported</span><br>
+              {% endif %}
               {% with summary=item.record.check_summary %}
                 {% if summary %}
                   <small>

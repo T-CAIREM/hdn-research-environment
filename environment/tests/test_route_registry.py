@@ -160,6 +160,7 @@ ROUTES = {
     "react_views.get_workflows": NO_TARGET,
     # Export requests and their review.
     "shared_bucket_export_requests": EXPORT_REQUEST,
+    "shared_bucket_export_status": EXPORT_REQUEST,
     "shared_bucket_export_link": EXPORT_REQUEST,
     "export_review_queue": STAFF,
     "export_review_detail": STAFF,

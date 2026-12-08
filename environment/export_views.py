@@ -1,18 +1,22 @@
 """Pages for model export requests held for staff release.
 
-Requesters list their own requests and ask for the link of a released one.
-Staff with the `environment.review_model_exports` permission review held
-requests in the console: inspect the platform's copy, release or deny. Every
-action is a POST with CSRF protection; export ids come from the URL as UUIDs
-and the API confirms each one against the signed-in person.
+Requesters list their own requests, follow one while it is checked and
+copied for review (pages ask for its state now and then; nothing is held
+open), and get the link of a released one: a page with the link, its lifetime
+and checksums, which the browser or a download tool fetches from storage
+directly. Staff with the `environment.review_model_exports` permission review
+held requests in the console: inspect the platform's copy, release or deny.
+Every action is a POST with CSRF protection; export ids come from the URL as
+UUIDs and the API confirms each one against the signed-in person.
 """
 
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
-from django.http import Http404, HttpResponseRedirect
+from django.http import Http404, JsonResponse
 from django.shortcuts import redirect, render
 from django.utils.dateformat import format as date_format
 from django.utils.timezone import localtime
+from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET, require_POST
 
 import environment.export_requests as export_requests
@@ -48,17 +52,43 @@ def export_requests_list(request):
     )
 
 
+@never_cache
+@require_GET
+@login_required
+@cloud_identity_required
+def export_request_status(request, export_id):
+    """The state of one of the user's requests, for a page that follows it
+    while it is being checked and copied."""
+    try:
+        record = export_requests.get_request(request.user, export_id)
+    except ExportRequestFailed as failure:
+        return JsonResponse(
+            {
+                "error": failure.code,
+                "message": str(failure),
+                "done": failure.status == 404,
+            },
+            status=failure.status,
+        )
+    return JsonResponse(export_requests.status_payload(record))
+
+
+@never_cache
 @require_POST
 @login_required
 @cloud_identity_required
 def export_request_link(request, export_id):
-    """Ask the API for the download link of a released request, now."""
+    """Ask the API for the download link of a released request, now, and show
+    it with its lifetime. The file comes from storage, not through the
+    portal."""
     try:
         link = export_requests.request_link(request.user, export_id)
     except ExportRequestFailed as failure:
         messages.error(request, str(failure))
         return redirect("shared_bucket_export_requests")
-    return HttpResponseRedirect(link.signed_url)
+    return render(
+        request, "environment/export_link.html", export_requests.describe_link(link)
+    )
 
 
 # Staff ---------------------------------------------------------------------
@@ -188,16 +218,21 @@ def export_review_deny(request, export_id):
     return redirect("export_review_detail", export_id=export_id)
 
 
+@never_cache
 @require_POST
 @login_required
 @cloud_identity_required
 @console_permission_required(REVIEW_PERMISSION)
 def export_review_inspect(request, export_id):
-    """Send the reviewer to a short-lived link to the platform's copy. The API
+    """Show the reviewer a short-lived link to the platform's copy. The API
     records the issue; the portal keeps nothing."""
     try:
-        signed_url = export_requests.inspect(request.user, export_id)
+        link = export_requests.inspect(request.user, export_id)
     except ExportRequestFailed as failure:
         _review_failure(request, failure, export_id)
         return redirect("export_review_detail", export_id=export_id)
-    return HttpResponseRedirect(signed_url)
+    return render(
+        request,
+        "environment/admin/export_review_inspect.html",
+        dict(export_requests.describe_link(link), export_id=export_id),
+    )

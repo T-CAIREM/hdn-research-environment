@@ -7,6 +7,11 @@
 <link rel="stylesheet" type="text/css" href="{% static 'environment/css/management_views.css' %}">
 {% endblock %}
 
+{% block local_js_bottom %}
+<script src="{% static 'environment/js/export_status.js' %}"></script>
+<script src="{% static 'environment/js/export_requests_page.js' %}"></script>
+{% endblock %}
+
 {% block title %}Your download requests{% endblock %}
 
 {% block content %}
@@ -14,8 +19,9 @@
   {% include "message_snippet.html" %}
   <h3 class="mb-4 jumbotron">Your download requests</h3>
   <p>
-    Model files you asked to download from shared buckets in the last 30 days. A file that passes the checks may wait
-    for a staff member to release it; you are told in your portal notifications when it is released or not released.
+    Model files you asked to download from shared buckets in the last 30 days. A file that passes the checks may be
+    copied for review and wait for a staff member to release it; you are told in your portal notifications when it is
+    released or not released. This page updates itself while a file is being checked and copied.
   </p>
   {% if error %}
     <div class="alert alert-danger" role="alert">{{ error }}</div>
@@ -35,7 +41,7 @@
       </thead>
       <tbody>
       {% for item in requests %}
-        <tr>
+        <tr{% if item.record.state == "checking" %} data-export-status-url="{% url 'shared_bucket_export_status' export_id=item.record.export_id %}"{% endif %}>
           <td>{{ item.record.object_name|default:item.record.filename }}</td>
           <td>{{ item.record.bucket_name }}</td>
           <td>{{ item.size_text }}</td>
@@ -48,11 +54,11 @@
             {% if item.record.reviewed_at %}
               <br><small class="text-muted">Reviewed {{ item.record.reviewed_at|date:"j M Y, H:i" }}</small>
             {% endif %}
+            {% if item.record.state == "checking" or item.record.state == "refused" or item.record.state == "expired" %}
+              <br><small>{{ item.message }}</small>
+            {% endif %}
             {% if item.deny_text %}
               <br><small>Reason: {{ item.deny_text }}</small>
-            {% endif %}
-            {% if item.refusal_text %}
-              <br><small>{{ item.refusal_text }}</small>
             {% endif %}
             {% if item.guidance == "r_training_data" %}
               <details>

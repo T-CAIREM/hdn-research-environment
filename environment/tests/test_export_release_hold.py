@@ -10,6 +10,7 @@ from django.conf import settings
 from django.contrib.auth.models import Permission
 from django.contrib.messages import get_messages
 from django.core.cache import cache
+from django.template.loader import render_to_string
 from django.test import Client, TestCase
 from django.urls import reverse
 
@@ -18,6 +19,8 @@ from environment.entities import ExportHeld, ExportSettings
 from environment.models import ExportRequestNotice
 from environment.services import (
     EXPORT_SETTINGS_CACHE_KEY,
+    _parse_export_settings,
+    export_help_context,
     export_result_payload,
     request_shared_bucket_export,
 )
@@ -214,11 +217,32 @@ class RequesterPagesTestCase(TestCase):
 
     def test_get_link_of_a_released_request(self):
         response, api = self.link(
-            api_answer(200, {"signed_url": "https://storage.example/copy"})
+            api_answer(
+                200,
+                {
+                    "export_id": EXPORT_ID,
+                    "signed_url": "https://storage.example/copy?sig=a&b=c",
+                    "expires_at": "2026-12-08T18:00:00Z",
+                    "expires_in": 14400,
+                    "filename": CRAFTED,
+                    "size": 100 * 1024**3,
+                    "format": "pytorch",
+                    "crc32c": "AAAAAA==",
+                    "md5_hash": "1B2M2Y8AsgTpgAmY7PhCfg==",
+                },
+            )
         )
-        self.assertRedirects(
-            response, "https://storage.example/copy", fetch_redirect_response=False
-        )
+        # A page with the link, its lifetime and checksums; the file comes
+        # from storage directly.
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("no-store", response["Cache-Control"])
+        content = response.content.decode()
+        self.assertIn('href="https://storage.example/copy?sig=a&amp;b=c"', content)
+        self.assertIn("4 hours from when it was issued", content)
+        self.assertIn("8 Dec 2026", content)
+        self.assertIn("100 GB", content)
+        self.assertIn("1B2M2Y8AsgTpgAmY7PhCfg==", content)
+        self.assertNotIn("<script>alert(1)</script>", content)
         self.assertEqual(str(api.call_args.args[0]), EXPORT_ID)
         self.assertEqual(
             api.call_args.kwargs, {"user_email": "member@cloud.example.com"}
@@ -494,7 +518,9 @@ class StaffReviewTestCase(TestCase):
         ):
             response = self.post("export_review_release")
         self.assertIn(
-            "You cannot release your own request; another reviewer must release it.",
+            "You cannot release your own request. Ask another reviewer to release "
+            "it; if you are the only reviewer, an administrator must first add "
+            "another reviewer to the workbench API's list.",
             shown(response),
         )
         with patch(
@@ -545,9 +571,11 @@ class StaffReviewTestCase(TestCase):
             ),
         ) as api:
             response = self.post("export_review_inspect")
-        self.assertRedirects(
-            response, "https://storage.example/audit", fetch_redirect_response=False
-        )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("no-store", response["Cache-Control"])
+        content = response.content.decode()
+        self.assertIn('href="https://storage.example/audit"', content)
+        self.assertIn("5 minutes from when it was issued", content)
         self.assertEqual(api.call_args.kwargs, {"staff_email": self.staff_email})
         with patch(
             "environment.api.inspect_export",
@@ -557,6 +585,81 @@ class StaffReviewTestCase(TestCase):
         self.assertTrue(
             any("not on the workbench API" in text for text in shown(response))
         )
+
+    def detail_with(self, check_summary, **extra):
+        with patch(
+            "environment.api.get_export_review",
+            return_value=api_answer(
+                200, self.staff_record(check_summary=check_summary, **extra)
+            ),
+        ):
+            return self.client.get(
+                reverse("export_review_detail", kwargs={"export_id": EXPORT_ID})
+            ).content.decode()
+
+    def test_a_partly_checked_file_is_shown_first(self):
+        content = self.detail_with(
+            {
+                "text_bytes": 10,
+                "text_budget": 81920,
+                "fully_checked": False,
+                "payload_bytes": 100 * 1024**3,
+                "payload_checked_bytes": 4 * 1024**2,
+                "unchecked": [
+                    "numeric payload read in part: 4194304 of 107374182400 bytes",
+                    "zip CRC of the tensor data members",
+                    "<b>crafted</b>",
+                ],
+            }
+        )
+        self.assertIn("Only partly checked automatically", content)
+        self.assertIn("Numeric payload read: 4 MB of 100 GB (under 0.01%).", content)
+        self.assertIn("<li>zip CRC of the tensor data members</li>", content)
+        self.assertIn("&lt;b&gt;crafted&lt;/b&gt;", content)
+        self.assertLess(
+            content.index('id="export-review-partial"'),
+            content.index('id="export-review-record"'),
+        )
+
+    def test_fully_checked_and_not_reported(self):
+        content = self.detail_with({"fully_checked": True, "unchecked": []})
+        self.assertIn('id="export-review-full"', content)
+        self.assertNotIn('id="export-review-partial"', content)
+        content = self.detail_with({"text_bytes": 10})
+        self.assertIn('id="export-review-coverage-unknown"', content)
+        # Parts not read mean partly checked, whatever the flag says.
+        content = self.detail_with({"fully_checked": True, "unchecked": ["x"]})
+        self.assertIn('id="export-review-partial"', content)
+
+    def test_queue_marks_partly_checked_files(self):
+        records = [
+            self.staff_record(check_summary={"fully_checked": False}),
+            self.staff_record(
+                check_summary={"fully_checked": True},
+                export_id=OTHER_EXPORT_ID,
+            ),
+        ]
+        with patch(
+            "environment.api.list_export_reviews",
+            return_value=api_answer(200, {"exports": records}),
+        ):
+            content = self.client.get(reverse("export_review_queue")).content.decode()
+        self.assertEqual(content.count("Partly checked"), 1)
+        self.assertEqual(content.count("Checked in full"), 1)
+        self.assertIn("Requester history (30 days)", content)
+
+    def test_action_log_in_words(self):
+        content = self.detail_with(
+            {"fully_checked": True},
+            actions=[
+                {"action": "link", "actor": "member@cloud.example.com", "at": None},
+                {"action": "delete_copy", "actor": None, "at": None},
+                {"action": "expire", "actor": None, "at": None},
+            ],
+        )
+        self.assertIn("Download link issued to the requester", content)
+        self.assertIn("Review copy deleted", content)
+        self.assertIn("Expired without review", content)
 
     def test_actions_need_post_and_csrf(self):
         for name in (
@@ -613,3 +716,250 @@ class FileManagerExportAnswerTestCase(TestCase):
             self.assertEqual(response.status_code, 202)
             self.assertEqual(response.json()["state"], "pending_release")
             self.assertNotIn("signed_url", response.json())
+
+
+class CheckingAnswersTestCase(TestCase):
+    """While exports are held, the API answers 202 export_checking and copies
+    the file for review in the background."""
+
+    def setUp(self):
+        self.user = create_user("member")
+        cache.set(
+            EXPORT_SETTINGS_CACHE_KEY,
+            ExportSettings(
+                enabled=True,
+                allowed_extensions=[".pt"],
+                max_bytes=100 * 1024**3,
+                link_expiry_seconds=14400,
+                release_mode="hold_all",
+            ),
+            60,
+        )
+        self.addCleanup(cache.delete, EXPORT_SETTINGS_CACHE_KEY)
+
+    def export(self, status_code, body):
+        with patch(
+            "environment.api.export_shared_bucket_file",
+            return_value=api_answer(status_code, body),
+        ):
+            return request_shared_bucket_export("bucket", "runs/model.pt", self.user)
+
+    def checking(self, export_id=EXPORT_ID):
+        return self.export(
+            202,
+            {
+                "state": "checking",
+                "code": "export_checking",
+                "export_id": export_id,
+                "filename": "model.pt",
+                "size": 5,
+                "format": "pytorch",
+            },
+        )
+
+    def test_being_checked_and_copied(self):
+        result = self.checking()
+        self.assertIsInstance(result, ExportHeld)
+        payload, status = export_result_payload(result)
+        self.assertEqual(status, 202)
+        self.assertEqual(payload["state"], "checking")
+        self.assertNotIn("signed_url", payload)
+        self.assertIn("a copy is being made for review", payload["message"])
+        self.assertEqual(
+            payload["status_url"],
+            reverse("shared_bucket_export_status", kwargs={"export_id": EXPORT_ID}),
+        )
+        self.checking()
+        self.assertEqual(
+            ExportRequestNotice.objects.filter(
+                user=self.user, export_id=EXPORT_ID, state="checking"
+            ).count(),
+            1,
+        )
+
+    def test_repeat_while_held(self):
+        result = self.export(
+            202,
+            {"state": "pending_release", "code": "export_held", "export_id": EXPORT_ID},
+        )
+        payload, status = export_result_payload(result)
+        self.assertEqual((status, payload["state"]), (202, "pending_release"))
+        self.assertIn("status_url", payload)
+
+    def test_an_answer_without_a_valid_id_is_not_followed(self):
+        result = self.checking(export_id="../other")
+        self.assertNotIsInstance(result, ExportHeld)
+        self.assertEqual(result.code, "export_unavailable")
+
+
+class ExportSettingsHelpTestCase(TestCase):
+    def help_for(self, **values):
+        cache.set(
+            EXPORT_SETTINGS_CACHE_KEY,
+            ExportSettings(enabled=True, allowed_extensions=[".pt"], **values),
+            60,
+        )
+        self.addCleanup(cache.delete, EXPORT_SETTINGS_CACHE_KEY)
+        return render_to_string(
+            "environment/_shared_bucket_download_help.html", export_help_context()
+        )
+
+    def test_settings_route_values(self):
+        parsed = _parse_export_settings(
+            {
+                "enabled": True,
+                "allowed_extensions": [".pt"],
+                "max_bytes": 100 * 1024**3,
+                "link_expiry_seconds": 14400,
+                "release_mode": "hold_all",
+            }
+        )
+        self.assertEqual(
+            (parsed.release_mode, parsed.link_expiry_seconds), ("hold_all", 14400)
+        )
+        parsed = _parse_export_settings(
+            {"allowed_extensions": [], "max_bytes": 1, "release_mode": "other"}
+        )
+        self.assertIsNone(parsed.release_mode)
+
+    def test_help_while_held(self):
+        text = self.help_for(
+            max_bytes=100 * 1024**3,
+            link_expiry_seconds=14400,
+            release_mode="hold_all",
+        )
+        self.assertIn("Up to 100 GB per file.", text)
+        self.assertIn("waits for a staff member to release it", text)
+        self.assertIn("the link is valid for 4 hours", text)
+
+    def test_help_when_links_are_issued_at_once(self):
+        text = self.help_for(
+            max_bytes=5 * 1024**3, link_expiry_seconds=300, release_mode="auto"
+        )
+        self.assertIn("Up to 5 GB per file.", text)
+        self.assertNotIn("waits for a staff member", text)
+        self.assertIn("The download link is valid for 5 minutes.", text)
+
+
+@skipIf(
+    not settings.ENABLE_CLOUD_RESEARCH_ENVIRONMENTS,
+    "Research environments are disabled",
+)
+class ExportStatusRouteTestCase(TestCase):
+    def setUp(self):
+        self.user = create_user("member")
+        self.client.force_login(self.user)
+        self.url = reverse(
+            "shared_bucket_export_status", kwargs={"export_id": EXPORT_ID}
+        )
+
+    def status(self, answer):
+        with patch("environment.api.get_export_request", return_value=answer) as api:
+            response = self.client.get(self.url)
+        return response, api
+
+    def test_being_checked(self):
+        response, api = self.status(api_answer(200, record("checking")))
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("no-store", response["Cache-Control"])
+        data = response.json()
+        self.assertEqual((data["state"], data["done"]), ("checking", False))
+        self.assertIn("a copy is being made for review", data["message"])
+        self.assertEqual(str(api.call_args.args[0]), EXPORT_ID)
+        self.assertEqual(
+            api.call_args.kwargs, {"user_email": "member@cloud.example.com"}
+        )
+
+    def test_held_after_the_copy(self):
+        data = self.status(api_answer(200, record("pending_release")))[0].json()
+        self.assertTrue(data["done"])
+        self.assertIn("waiting for a staff member to release it", data["message"])
+        self.assertIn("22 December 2026", data["message"])
+
+    def test_refused_after_the_checks(self):
+        for body, expected in (
+            (
+                record("refused", error="not_found"),
+                "The file changed or was removed before it could be checked and copied.",
+            ),
+            (
+                record("refused", error="export_unavailable"),
+                "The file could not be checked or copied for review.",
+            ),
+        ):
+            data = self.status(api_answer(200, body))[0].json()
+            self.assertTrue(data["done"])
+            self.assertTrue(data["message"].startswith(expected), data["message"])
+        data = self.status(
+            api_answer(
+                200,
+                record(
+                    "refused",
+                    error="content_refused",
+                    reason="keeps_training_data",
+                    object_name="fit.rds",
+                ),
+            )
+        )[0].json()
+        self.assertEqual(data["guidance"], "r_training_data")
+
+    def test_not_found_stops_and_unavailable_does_not(self):
+        response = self.status(api_answer(404, {"error": "not_found"}))[0]
+        self.assertEqual(response.status_code, 404)
+        self.assertTrue(response.json()["done"])
+        response = self.status(api_answer(503, {"error": "export_unavailable"}))[0]
+        self.assertEqual(response.status_code, 503)
+        self.assertFalse(response.json()["done"])
+
+    def test_get_only(self):
+        self.assertEqual(self.client.post(self.url).status_code, 405)
+
+    def test_requests_page_follows_requests_being_checked(self):
+        with patch(
+            "environment.api.list_export_requests",
+            return_value=api_answer(
+                200,
+                {
+                    "exports": [
+                        record("checking"),
+                        record("pending_release", export_id=OTHER_EXPORT_ID),
+                    ]
+                },
+            ),
+        ):
+            content = self.client.get(
+                reverse("shared_bucket_export_requests")
+            ).content.decode()
+        self.assertEqual(content.count("data-export-status-url="), 1)
+        self.assertIn(f'data-export-status-url="{self.url}"', content)
+        self.assertIn("environment/js/export_status.js", content)
+        self.assertIn("environment/js/export_requests_page.js", content)
+        self.assertIn("a copy is being made for review", content)
+        main = content.split("<main>", 1)[1].split("</main>", 1)[0]
+        self.assertNotIn("<script", main)
+
+
+class CopyFailureNotificationTestCase(TestCase):
+    def test_refusal_told_only_after_being_checked(self):
+        user = create_user("member")
+        ExportRequestNotice.objects.create(
+            user=user, export_id=EXPORT_ID, state="checking"
+        )
+        export_requests.notify_decisions(
+            user,
+            [
+                export_requests._record(record("refused", error="export_unavailable")),
+                export_requests._record(
+                    record(
+                        "refused", error="content_refused", export_id=OTHER_EXPORT_ID
+                    )
+                ),
+            ],
+        )
+        (message,) = Notification.objects.filter(recipient=user).values_list(
+            "message", flat=True
+        )
+        self.assertIn(
+            'Your download request for "model.pt" could not be completed', message
+        )
+        self.assertIn("could not be checked or copied for review", message)
