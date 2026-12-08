@@ -446,6 +446,8 @@ class UpdateWorkspaceBillingAccountForm(forms.Form):
     ):
         super(UpdateWorkspaceBillingAccountForm, self).__init__(*args, **kwargs)
         self.fields["workspace_project_id"].initial = workspace_project_id
+        # The workspace is the one the view checked, never a value from the body.
+        self.fields["workspace_project_id"].disabled = True
         self.fields["billing_account_id"].choices = [
             (
                 billing_account["id"],

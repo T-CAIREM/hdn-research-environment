@@ -1,10 +1,13 @@
 import logging
 import traceback
+import uuid
 from collections import defaultdict
 from typing import Any, Dict, Iterable, Optional, Tuple
 
+import requests
 from django.apps import apps
 from django.contrib.sites.shortcuts import get_current_site
+from django.db import transaction
 from django.db.models import Model, Q
 from django.urls import NoReverseMatch, reverse
 
@@ -67,6 +70,7 @@ from environment.exceptions import (
     GetSimplifiedWorkspaceFailed,
     GetWorkflowFailed,
     IdentityProvisioningFailed,
+    InvitationNotAvailable,
     InvitedUserIsAccountOwner,
     ListGroupRolesFailed,
     RemoveRolesFromCloudGroupFailed,
@@ -80,6 +84,7 @@ from environment.exceptions import (
     StartEnvironmentFailed,
     StopEnvironmentFailed,
     UpdateWorkspaceBillingAccountFailed,
+    WorkbenchCollaborationUnavailable,
 )
 from environment.models import (
     BillingAccountSharingInvite,
@@ -214,8 +219,63 @@ def is_shared_bucket_admin(
     )
 
 
-def is_environment_owner(user: User, workbench_owner_username: str) -> bool:
-    return workbench_owner_username == user.username
+def has_shared_bucket_access(
+    shared_workspaces_list: Iterable[SharedWorkspace], shared_bucket_name: str
+) -> bool:
+    """Whether the bucket is listed for the user at all: owner or any sharee.
+
+    The API lists a shared bucket for a user only when the user holds a role on
+    it, so presence in the list is the server-side record of access.
+    """
+    return any(
+        bucket.name == shared_bucket_name
+        for workspace in shared_workspaces_list
+        for bucket in workspace.buckets
+    )
+
+
+def is_owned_bucket_share(owner: User, shared_bucket_name: str, share_id) -> bool:
+    """Whether the share invite belongs to this owner and this bucket."""
+    try:
+        share_pk = int(share_id)
+    except (TypeError, ValueError):
+        return False
+    return (
+        get_owned_shares_of_bucket(owner=owner, shared_bucket_name=shared_bucket_name)
+        .filter(pk=share_pk)
+        .exists()
+    )
+
+
+def is_owned_billing_account_share(
+    owner: User, billing_account_id: str, share_id
+) -> bool:
+    """Whether the share invite belongs to this owner and this billing account."""
+    try:
+        share_pk = int(share_id)
+    except (TypeError, ValueError):
+        return False
+    return (
+        get_owned_shares_of_billing_account(
+            owner=owner, billing_account_id=billing_account_id
+        )
+        .filter(pk=share_pk)
+        .exists()
+    )
+
+
+def is_workbench_notification(
+    workspace_project_id: str, service_account_name: str, notification_id
+) -> bool:
+    """Whether the notification belongs to this workbench."""
+    return any(
+        str(notification.get("id")) == str(notification_id)
+        for notification in get_workbench_notifications(
+            workspace_project_id=workspace_project_id,
+            service_account_name=service_account_name,
+        )
+        if isinstance(notification, dict)
+    )
 
 
 def get_owned_shares_of_billing_account(owner: User, billing_account_id: str):
@@ -237,30 +297,120 @@ def invite_user_to_shared_billing_account(
     return invite
 
 
+INVITATION_NOT_AVAILABLE_MESSAGE = (
+    "This invitation is not available to your account. It may have been "
+    "accepted or revoked, or sent to an email address that is not one of your "
+    "account's verified addresses."
+)
+
+
+def invitation_addresses(user: User) -> set:
+    """The addresses an invitation for this user can have been sent to.
+
+    Invitations are mailed to the address the owner typed. The user it is for
+    is the one who holds that address: one of the account's verified emails
+    (the primary email included) or the account's cloud identity email.
+    Compared without regard to case.
+    """
+    addresses = set()
+    get_emails = getattr(user, "get_emails", None)
+    if callable(get_emails):
+        addresses.update(get_emails())
+    elif getattr(user, "email", None):
+        addresses.add(user.email)
+    try:
+        addresses.add(user.cloud_identity.email)
+    except (CloudIdentity.DoesNotExist, AttributeError):
+        pass
+    return {address.strip().lower() for address in addresses if address}
+
+
+def _is_invitation_addressee(user: User, invite) -> bool:
+    address = (invite.user_contact_email or "").strip().lower()
+    return bool(address) and address in invitation_addresses(user)
+
+
+def _invitation_token(token) -> Optional[uuid.UUID]:
+    try:
+        return uuid.UUID(str(token))
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def get_sharing_invitation(model, user: User, token):
+    """The unrevoked invitation behind the token, if it is addressed to the
+    user and not accepted by anyone else; otherwise InvitationNotAvailable."""
+    return _available_invitation(model.objects.all(), user, token)
+
+
+def _available_invitation(queryset, user: User, token):
+    token = _invitation_token(token)
+    invite = (
+        queryset.select_related("owner").filter(token=token, is_revoked=False).first()
+        if token is not None
+        else None
+    )
+    if invite is None or not _is_invitation_addressee(user, invite):
+        raise InvitationNotAvailable()
+    if invite.user_id is not None and invite.user_id != user.pk:
+        raise InvitationNotAvailable()
+    return invite
+
+
 def consume_billing_account_sharing_token(
     user: User, token: str
 ) -> BillingAccountSharingInvite:
-    invite = BillingAccountSharingInvite.objects.get(token=token, is_revoked=False)
-    if invite.owner == user:
-        raise InvitedUserIsAccountOwner
-    invite.user = user
-    invite.save()
+    """Accept a billing account invitation for the user it was sent to.
 
+    The invitation row is locked while it is checked and claimed, so a token
+    is accepted once. Accepting it again as the same user changes nothing.
+    The share itself is queued by the invite's post_save signal.
+    """
+    with transaction.atomic():
+        invite = _available_invitation(
+            BillingAccountSharingInvite.objects.select_for_update(of=("self",)),
+            user,
+            token,
+        )
+        if invite.owner_id == user.pk:
+            raise InvitedUserIsAccountOwner
+        if invite.user_id == user.pk:
+            return invite
+        if invite.is_consumed:
+            raise InvitationNotAvailable()
+        invite.user = user
+        invite.save()
     return invite
 
 
 def consume_bucket_sharing_token(user: User, token: str) -> BucketSharingInvite:
-    invite = BucketSharingInvite.objects.get(token=token, is_revoked=False)
-    invite.user = user
-    share_bucket(
-        owner_email=invite.owner.cloud_identity.email,
-        user_email=invite.user.cloud_identity.email,
-        bucket_name=invite.shared_bucket_name,
-        workspace_project_id=invite.shared_workspace_name,
-        permissions=invite.permissions,
-    )
-    invite.is_consumed = True
-    invite.save()
+    """Accept a shared bucket invitation for the user it was sent to.
+
+    The invitation row is locked while it is checked, shared and marked
+    consumed, so a token is accepted once; if the share fails, the
+    invitation stays open. Accepting it again as the same user changes
+    nothing.
+    """
+    with transaction.atomic():
+        invite = _available_invitation(
+            BucketSharingInvite.objects.select_for_update(of=("self",)), user, token
+        )
+        if invite.owner_id == user.pk:
+            raise InvitedUserIsAccountOwner
+        if invite.is_consumed:
+            if invite.user_id == user.pk:
+                return invite
+            raise InvitationNotAvailable()
+        share_bucket(
+            owner_email=invite.owner.cloud_identity.email,
+            user_email=user.cloud_identity.email,
+            bucket_name=invite.shared_bucket_name,
+            workspace_project_id=invite.shared_workspace_name,
+            permissions=invite.permissions,
+        )
+        invite.user = user
+        invite.is_consumed = True
+        invite.save()
     return invite
 
 
@@ -283,38 +433,91 @@ def share_billing_account(owner_email: str, user_email: str, billing_account_id:
 
 
 def revoke_billing_account_access(billing_account_sharing_invite_id: int):
-    billing_account_sharing_invite = BillingAccountSharingInvite.objects.select_related(
-        "owner__cloud_identity", "user__cloud_identity"
-    ).get(pk=billing_account_sharing_invite_id)
-    billing_account_sharing_invite.is_revoked = True
-    billing_account_sharing_invite.save()
+    """Revoke the invite, and the access it granted if it was consumed.
 
-    if billing_account_sharing_invite.is_consumed:
-        _revoke_consumed_billing_account_access(billing_account_sharing_invite)
+    The row is locked as the share task locks it, so a share in progress
+    finishes first and its access is then revoked here.
+    """
+    with transaction.atomic():
+        invite = (
+            BillingAccountSharingInvite.objects.select_for_update(of=("self",))
+            .select_related("owner__cloud_identity", "user__cloud_identity")
+            .get(pk=billing_account_sharing_invite_id)
+        )
+        if invite.is_consumed:
+            _revoke_granted_access(
+                invite,
+                lambda owner_email, user_email: api.revoke_billing_account_access(
+                    owner_email=owner_email,
+                    user_email=user_email,
+                    billing_account_id=invite.billing_account_id,
+                ),
+                BillingAccessRevokationFailed,
+            )
+        invite.is_revoked = True
+        invite.save()
 
 
-@handle_api_error(
-    "Billing Account Access Revocation",
-    BillingAccessRevokationFailed,
-    lambda billing_account_sharing_invite: {
-        "owner_email": billing_account_sharing_invite.owner.cloud_identity.email,
-        "user_email": billing_account_sharing_invite.user.cloud_identity.email,
-        "billing_account_id": billing_account_sharing_invite.billing_account_id,
-    },
+REVOCATION_RETRY_MESSAGE = (
+    "Access could not be revoked right now. Please try again later."
 )
-def _revoke_consumed_billing_account_access(
-    billing_account_sharing_invite: BillingAccountSharingInvite,
-):
-    owner_email = billing_account_sharing_invite.owner.cloud_identity.email
-    user_email = billing_account_sharing_invite.user.cloud_identity.email
-    billing_account_id = billing_account_sharing_invite.billing_account_id
 
-    response = api.revoke_billing_account_access(
-        owner_email=owner_email,
-        user_email=user_email,
-        billing_account_id=billing_account_id,
+
+def _revoke_granted_access(invite, call_api, exception_class) -> None:
+    """Remove the access a consumed invite granted, before it is marked
+    revoked.
+
+    Returns when the API removed the access, or when its target no longer
+    exists: the API answers 404 or 410 (not_found), or the owner or the
+    invitee no longer has a cloud identity. Those cases are logged and the
+    invite is then marked revoked, so it does not stay listed as active with
+    nothing left to revoke. Raises exception_class, which leaves the invite
+    active, for an answer worth retrying (a failed request, 429, 5xx) and for
+    any other refusal.
+    """
+    try:
+        owner_email = invite.owner.cloud_identity.email
+        user_email = invite.user.cloud_identity.email
+    except (CloudIdentity.DoesNotExist, AttributeError):
+        logger.warning(
+            "Share %s marked revoked without an API call: an identity is gone",
+            invite.pk,
+        )
+        return
+    try:
+        response = call_api(owner_email, user_email)
+    except requests.exceptions.RequestException as error:
+        logger.warning("Revocation of share %s failed; retryable", invite.pk)
+        raise exception_class(REVOCATION_RETRY_MESSAGE, status_code=503) from error
+    if response.ok:
+        return
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+    data = data if isinstance(data, dict) else {}
+    code = data.get("error")
+    if response.status_code in (404, 410) or code == "not_found":
+        logger.warning(
+            "Share %s marked revoked: the API reports its target gone "
+            "(status=%s code=%s)",
+            invite.pk,
+            response.status_code,
+            code,
+        )
+        return
+    logger.warning(
+        "Revocation of share %s refused: status=%s code=%s",
+        invite.pk,
+        response.status_code,
+        code,
     )
-    return response
+    if response.status_code == 429 or response.status_code >= 500:
+        raise exception_class(REVOCATION_RETRY_MESSAGE, status_code=503)
+    message = data.get("message")
+    if not isinstance(message, str) or not message:
+        message = "Access could not be revoked."
+    raise exception_class(message, status_code=response.status_code)
 
 
 def invite_user_to_shared_bucket(
@@ -655,6 +858,21 @@ def check_collaborator_project_access(collaborator_email: str, project_id: str) 
     return True
 
 
+def check_collaborators_project_access(collaborators, project_id: str) -> None:
+    """Apply the add-collaborator access rule to every collaborator named at creation.
+
+    Raises PublishedProjectAccessFailed for the first collaborator the rule refuses.
+    """
+    if not collaborators:
+        return
+    if not isinstance(collaborators, list) or not all(
+        isinstance(email, str) for email in collaborators
+    ):
+        raise PublishedProjectAccessFailed("Invalid collaborator list.")
+    for collaborator_email in collaborators:
+        check_collaborator_project_access(collaborator_email, project_id)
+
+
 def _get_projects_for_environments(
     environments: Iterable[ResearchEnvironment],
     user: User,
@@ -696,7 +914,11 @@ def _get_project_for_environment(
     GetAvailableEnvironmentsFailed,
     lambda user: {"user_email": user.cloud_identity.email},
 )
-def get_active_environments(user: User) -> Iterable[ResearchEnvironment]:
+def _listed_active_environments(
+    user: User,
+) -> Tuple[list[ResearchEnvironment], list[ResearchEnvironment]]:
+    """The user's active workbenches: those in workspaces the user owns, and
+    those in other users' workspaces that are shared with the user."""
     email = user.cloud_identity.email
     # Own drafts are resolved in every submission state (no author-editable
     # filter): a submitted draft's workbench must still deserialize with its
@@ -711,19 +933,31 @@ def get_active_environments(user: User) -> Iterable[ResearchEnvironment]:
     # Process through full workspace deserialization to capture all service errors
     workspaces = deserialize_workspaces(data, projects)
 
-    # Extract all environments from all workspaces
-    all_environments = []
+    owned, shared_with_user = [], []
     for workspace in workspaces:
-        if hasattr(workspace, "workbenches") and workspace.workbenches:
-            all_environments.extend(workspace.workbenches)
+        listed = (
+            owned if getattr(workspace, "is_owner", False) is True else shared_with_user
+        )
+        # A workbench that is still being created is listed as an
+        # EntityScaffolding, which has no is_active and no project to check
+        # access against.
+        listed.extend(
+            environment
+            for environment in getattr(workspace, "workbenches", None) or []
+            if isinstance(environment, ResearchEnvironment) and environment.is_active
+        )
+    return owned, shared_with_user
 
-    # A workbench that is still being created is listed as an EntityScaffolding,
-    # which has no is_active and no project to check access against.
-    return [
-        environment
-        for environment in all_environments
-        if isinstance(environment, ResearchEnvironment) and environment.is_active
-    ]
+
+def get_active_environments(user: User) -> Iterable[ResearchEnvironment]:
+    """The active workbenches in workspaces the user owns."""
+    return _listed_active_environments(user)[0]
+
+
+def get_collaborative_environments(user: User) -> Iterable[ResearchEnvironment]:
+    """The active workbenches in other users' workspaces that are shared with
+    the user as a collaborator."""
+    return _listed_active_environments(user)[1]
 
 
 def get_environments_with_projects(
@@ -776,7 +1010,22 @@ def get_workspace_workflows(user: User) -> Iterable[Workflow]:
 def get_environment_project_pairs_with_expired_access(
     user: User,
 ) -> Iterable[Tuple[ResearchEnvironment, Any]]:
-    active_environments = get_active_environments(user)
+    """Workbenches in the user's own workspaces whose dataset the user can no
+    longer access, with their projects."""
+    return _pairs_with_expired_access(user, get_active_environments(user))
+
+
+def get_collaborations_with_expired_access(
+    user: User,
+) -> Iterable[Tuple[ResearchEnvironment, Any]]:
+    """Workbenches shared with the user in other users' workspaces whose
+    dataset the user can no longer access, with their projects."""
+    return _pairs_with_expired_access(user, get_collaborative_environments(user))
+
+
+def _pairs_with_expired_access(
+    user: User, active_environments: Iterable[ResearchEnvironment]
+) -> Iterable[Tuple[ResearchEnvironment, Any]]:
     if not active_environments:
         return []
     projects = _get_projects_for_environments(active_environments, user)
@@ -1205,32 +1454,27 @@ def share_bucket(
 
 
 def revoke_shared_bucket_access(bucket_sharing_invite_id: str):
-    bucket_sharing_invite = BucketSharingInvite.objects.select_related(
-        "owner__cloud_identity", "user__cloud_identity"
-    ).get(pk=bucket_sharing_invite_id)
-    bucket_sharing_invite.is_revoked = True
-    bucket_sharing_invite.save()
-
-    if bucket_sharing_invite.is_consumed:
-        _revoke_consumed_shared_bucket_access(bucket_sharing_invite)
-
-
-@handle_api_error(
-    "Bucket Access Revocation",
-    BucketAccessRevokationFailed,
-    lambda bucket_sharing_invite: {
-        "owner_email": bucket_sharing_invite.owner.cloud_identity.email,
-        "user_email": bucket_sharing_invite.user.cloud_identity.email,
-        "bucket_name": bucket_sharing_invite.shared_bucket_name,
-    },
-)
-def _revoke_consumed_shared_bucket_access(bucket_sharing_invite: BucketSharingInvite):
-    response = api.revoke_shared_bucket_access(
-        owner_email=bucket_sharing_invite.owner.cloud_identity.email,
-        user_email=bucket_sharing_invite.user.cloud_identity.email,
-        bucket_name=bucket_sharing_invite.shared_bucket_name,
-    )
-    return response
+    """Revoke the invite, and the bucket access it granted if it was
+    consumed. The access is removed first (see _revoke_granted_access); the
+    row is locked meanwhile."""
+    with transaction.atomic():
+        invite = (
+            BucketSharingInvite.objects.select_for_update(of=("self",))
+            .select_related("owner__cloud_identity", "user__cloud_identity")
+            .get(pk=bucket_sharing_invite_id)
+        )
+        if invite.is_consumed:
+            _revoke_granted_access(
+                invite,
+                lambda owner_email, user_email: api.revoke_shared_bucket_access(
+                    owner_email=owner_email,
+                    user_email=user_email,
+                    bucket_name=invite.shared_bucket_name,
+                ),
+                BucketAccessRevokationFailed,
+            )
+        invite.is_revoked = True
+        invite.save()
 
 
 def get_owned_shares_of_bucket(owner: User, shared_bucket_name: str):
@@ -1501,26 +1745,35 @@ def update_workspace_billing_account(
 def get_workbench_collaborators(
     workspace_project_id: str, service_account_name: str
 ) -> list:
-    response = api.get_workbench_collaborators(
-        workspace_project_id=workspace_project_id,
-        service_account_name=service_account_name,
+    """The workbench's collaborators. Raises WorkbenchCollaborationUnavailable
+    when the API does not answer with the list."""
+    return _read_collaboration(
+        lambda: api.get_workbench_collaborators(
+            workspace_project_id=workspace_project_id,
+            service_account_name=service_account_name,
+        ),
+        "collaborators",
+        "The collaborators of this workbench could not be loaded. Please try again.",
     )
 
-    if not response.ok:
-        try:
-            error_message = response.json().get(
-                "error", "Failed to fetch collaborators"
-            )
-        except (ValueError, TypeError):
-            error_message = "Failed to fetch collaborators - Invalid response format"
-        logger.error(
-            f"Failed to get workbench collaborators: {error_message}",
-            extra={"traceback": traceback.format_exc()},
-        )
-        return []
 
-    collaborators_data = response.json()
-    return collaborators_data.get("collaborators", [])
+def _read_collaboration(call_api, key: str, message: str) -> list:
+    """The list under `key` in the API's answer, or
+    WorkbenchCollaborationUnavailable(message) when the request fails, the
+    answer is an error, or it holds no such list."""
+    try:
+        response = call_api()
+        data = response.json() if response.ok else None
+    except (requests.exceptions.RequestException, ValueError) as error:
+        logger.warning("Reading workbench %s failed", key, exc_info=True)
+        raise WorkbenchCollaborationUnavailable(message) from error
+    items = data.get(key) if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        logger.warning(
+            "Reading workbench %s failed: status=%s", key, response.status_code
+        )
+        raise WorkbenchCollaborationUnavailable(message)
+    return items
 
 
 @handle_api_error(
@@ -1566,26 +1819,16 @@ def remove_workbench_collaborator(
 def get_workbench_notifications(
     workspace_project_id: str, service_account_name: str
 ) -> list:
-    response = api.get_workbench_notifications(
-        workspace_project_id=workspace_project_id,
-        service_account_name=service_account_name,
+    """The workbench's notifications. Raises WorkbenchCollaborationUnavailable
+    when the API does not answer with the list."""
+    return _read_collaboration(
+        lambda: api.get_workbench_notifications(
+            workspace_project_id=workspace_project_id,
+            service_account_name=service_account_name,
+        ),
+        "notifications",
+        "The notifications of this workbench could not be loaded. Please try again.",
     )
-
-    if not response.ok:
-        try:
-            error_message = response.json().get(
-                "error", "Failed to fetch notifications"
-            )
-        except (ValueError, TypeError):
-            error_message = "Failed to fetch notifications - Invalid response format"
-        logger.error(
-            f"Failed to get workbench notifications: {error_message}",
-            extra={"traceback": traceback.format_exc()},
-        )
-        return []
-
-    notifications_data = response.json()
-    return notifications_data.get("notifications", [])
 
 
 def mark_notification_as_viewed(notification_id: int) -> bool:

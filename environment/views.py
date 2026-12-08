@@ -13,6 +13,7 @@ from django.views.decorators.http import require_GET, require_http_methods
 from django.contrib.auth import get_user_model
 
 import environment.constants as constants
+import environment.ownership as ownership
 import environment.services as services
 from environment.config import get_support_email
 from environment.decorators import (
@@ -32,7 +33,11 @@ from environment.exceptions import (
     EnvironmentCreationFailed,
     GetAvailableEnvironmentsFailed,
     GetBillingAccountsListFailed,
+    InvitationNotAvailable,
+    InvitedUserIsAccountOwner,
     RenewEnvironmentCertificateFailed,
+    WorkbenchCollaborationUnavailable,
+    AccessRevocationFailed,
 )
 
 from environment.forms import (
@@ -213,6 +218,12 @@ def research_environments_partial(request):
 
     execution_resource_name = request.GET.get("execution_resource_name")
     if execution_resource_name:
+        try:
+            # Only an execution the portal started for this user is read.
+            ownership.execution(request, execution_resource_name)
+        except ownership.TargetNotFound:
+            execution_resource_name = None
+    if execution_resource_name:
         workflow = services.get_execution(execution_resource_name)
         success = workflow.status == WorkflowStatus.SUCCESS
         workflow_state_context = {
@@ -307,11 +318,9 @@ def create_shared_workspace(request):
 @cloud_identity_required
 def create_research_environment(request, workspace_id):
     with concurrent.futures.ThreadPoolExecutor() as executor:
-        workspaces_list_future = executor.submit(
-            services.get_workspaces_list, request.user
-        )
+        workspaces_list_future = executor.submit(ownership.workspaces, request)
         shared_workspaces_list_feature = executor.submit(
-            services.get_shared_workspaces_list, request.user
+            ownership.shared_workspaces, request
         )
     workspaces_list = workspaces_list_future.result()
     shared_workspaces = shared_workspaces_list_feature.result()
@@ -328,10 +337,9 @@ def create_research_environment(request, workspace_id):
             "You have to have at least one workspace in order to create a research environment. You can create one using the form below.",
         )
         return redirect("create_workspace")
-    selected_workspace = next(
-        workspace
-        for workspace in available_workspaces
-        if workspace.gcp_project_id == workspace_id
+    # Workbenches are created only in a workspace the user owns.
+    selected_workspace = ownership.workspace(
+        request, workspace_id, role=ownership.OWNER, created=True
     )
     projects = services.get_available_projects(request.user)
     (
@@ -358,10 +366,14 @@ def create_research_environment(request, workspace_id):
                     project = services.resolve_selectable_project(
                         form.cleaned_data["project_id"]
                     )
+                    services.check_collaborators_project_access(
+                        form.cleaned_data.get("users_list", []),
+                        form.cleaned_data["project_id"],
+                    )
                     services.create_research_environment(
                         user=request.user,
                         project=project,
-                        workspace_project_id=form.cleaned_data["workspace_project_id"],
+                        workspace_project_id=selected_workspace.gcp_project_id,
                         machine_type=form.cleaned_data["machine_type"],
                         workbench_type=form.cleaned_data["environment_type"],
                         disk_size=form.cleaned_data.get("disk_size"),
@@ -377,7 +389,10 @@ def create_research_environment(request, workspace_id):
                         "Workbench creation has been started - it takes between 3 and 10 minutes based on the selected configuration.",
                     )
                     return redirect("research_environments")
-                except EnvironmentCreationFailed as e:
+                except (
+                    EnvironmentCreationFailed,
+                    services.PublishedProjectAccessFailed,
+                ) as e:
                     messages.error(request, str(e))
             else:
                 messages.error(
@@ -426,7 +441,7 @@ def create_research_environment(request, workspace_id):
 @login_required
 @cloud_identity_required
 def create_shared_bucket(request, workspace_id):
-    shared_workspaces_list = services.get_shared_workspaces_list(request.user)
+    shared_workspaces_list = ownership.shared_workspaces(request)
     available_shared_workspaces = [
         workspace
         for workspace in shared_workspaces_list
@@ -438,10 +453,9 @@ def create_shared_bucket(request, workspace_id):
             "You have to have at least one shared workspace in order to create a shared_bucket. You can create one using the form below.",
         )
         return redirect("create_workspace")
-    selected_shared_workspace = next(
-        shared_workspace
-        for shared_workspace in available_shared_workspaces
-        if shared_workspace.gcp_project_id == workspace_id
+    # Buckets are created only in a sharing workspace the user owns.
+    selected_shared_workspace = ownership.shared_workspace(
+        request, workspace_id, role=ownership.OWNER, created=True
     )
 
     if request.method == "POST":
@@ -456,7 +470,7 @@ def create_shared_bucket(request, workspace_id):
                     user_defined_bucket_name=form.cleaned_data[
                         "user_defined_bucket_name"
                     ],
-                    workspace_project_id=form.cleaned_data["workspace_project_id"],
+                    workspace_project_id=selected_shared_workspace.gcp_project_id,
                 )
                 return redirect("research_environments")
             except (CreateSharedBucketFailed, ValueError, ConnectionError) as e:
@@ -501,7 +515,15 @@ def manage_billing_account(request, billing_account_id):
                 )
                 return redirect(request.path)
         elif form_action == "revoke_access":
-            services.revoke_billing_account_access(request.POST["share_id"])
+            share_id = request.POST.get("share_id")
+            if not services.is_owned_billing_account_share(
+                owner, billing_account_id, share_id
+            ):
+                raise Http404()
+            try:
+                services.revoke_billing_account_access(share_id)
+            except AccessRevocationFailed as error:
+                messages.error(request, str(error))
             return redirect(request.path)
 
     billing_account_shares = services.get_owned_shares_of_billing_account(
@@ -526,8 +548,16 @@ def manage_billing_account(request, billing_account_id):
 @login_required
 def confirm_billing_account_sharing(request):
     if request.method == "POST":
-        token = request.POST["token"]
-        services.consume_billing_account_sharing_token(user=request.user, token=token)
+        try:
+            services.consume_billing_account_sharing_token(
+                user=request.user, token=request.POST.get("token")
+            )
+        except InvitationNotAvailable:
+            messages.error(request, services.INVITATION_NOT_AVAILABLE_MESSAGE)
+            return redirect("research_environments")
+        except InvitedUserIsAccountOwner:
+            messages.error(request, "You own this billing account.")
+            return redirect("research_environments")
         messages.info(
             request,
             "You accepted the billing invitation! The account will be accessible in a few moments.",
@@ -539,13 +569,17 @@ def confirm_billing_account_sharing(request):
         messages.error(request, "The invitation is either invalid or expired.")
         return redirect("research_environments")
 
-    invite = BillingAccountSharingInvite.objects.select_related("owner").get(
-        token=token, is_revoked=False
-    )
+    try:
+        invite = services.get_sharing_invitation(
+            BillingAccountSharingInvite, request.user, token
+        )
+    except InvitationNotAvailable:
+        invite = None
     context = {
         "token": token,
-        "invitation_owner": invite.owner,
-        "is_owner": request.user == invite.owner,
+        "invitation_owner": invite.owner if invite else None,
+        "is_owner": invite is not None and request.user == invite.owner,
+        "not_available_message": services.INVITATION_NOT_AVAILABLE_MESSAGE,
     }
     return render(request, "environment/manage_shared_billing_invitation.html", context)
 
@@ -555,9 +589,10 @@ def confirm_billing_account_sharing(request):
 @cloud_identity_required
 @transaction.atomic
 def manage_shared_bucket(request, shared_workspace_name, shared_bucket_name):
-    shared_workspaces_list = services.get_shared_workspaces_list(request.user)
-    if not services.is_shared_bucket_owner(shared_workspaces_list, shared_bucket_name):
-        raise Http404()
+    # The user's own bucket, listed under the sharing workspace in the URL.
+    ownership.shared_bucket(
+        request, shared_workspace_name, shared_bucket_name, owner=True
+    )
 
     bucket_content = services.get_shared_bucket_content(
         shared_bucket_name, request.user
@@ -587,7 +622,13 @@ def manage_shared_bucket(request, shared_workspace_name, shared_bucket_name):
                 )
                 return redirect(request.path)
         elif form_action == "revoke_access":
-            services.revoke_shared_bucket_access(request.POST["share_id"])
+            share_id = request.POST.get("share_id")
+            if not services.is_owned_bucket_share(owner, shared_bucket_name, share_id):
+                raise Http404()
+            try:
+                services.revoke_shared_bucket_access(share_id)
+            except AccessRevocationFailed as error:
+                messages.error(request, str(error))
             return redirect(request.path)
 
     bucket_shares = services.get_owned_shares_of_bucket(
@@ -613,14 +654,18 @@ def manage_shared_bucket(request, shared_workspace_name, shared_bucket_name):
 @cloud_identity_required
 @transaction.atomic
 def manage_shared_bucket_files(request, shared_workspace_name, shared_bucket_name):
-    shared_workspaces_list = services.get_shared_workspaces_list(request.user)
-    if services.is_shared_bucket_owner(shared_workspaces_list, shared_bucket_name):
+    # The bucket as listed under the sharing workspace in the URL.
+    shared_workspaces_list = ownership.shared_workspaces(request)
+    bucket = ownership.shared_bucket(
+        request, shared_workspace_name, shared_bucket_name, owner=False
+    )
+    if bucket.is_owner:
         return redirect(
             "manage_shared_bucket",
             shared_workspace_name=shared_workspace_name,
             shared_bucket_name=shared_bucket_name,
         )
-    if not services.is_shared_bucket_admin(shared_workspaces_list, shared_bucket_name):
+    if not bucket.is_admin:
         raise Http404()
 
     bucket_content = services.get_shared_bucket_content(
@@ -654,8 +699,16 @@ def manage_shared_bucket_files(request, shared_workspace_name, shared_bucket_nam
 @login_required
 def confirm_bucket_sharing(request):
     if request.method == "POST":
-        token = request.POST["token"]
-        services.consume_bucket_sharing_token(user=request.user, token=token)
+        try:
+            services.consume_bucket_sharing_token(
+                user=request.user, token=request.POST.get("token")
+            )
+        except InvitationNotAvailable:
+            messages.error(request, services.INVITATION_NOT_AVAILABLE_MESSAGE)
+            return redirect("research_environments")
+        except InvitedUserIsAccountOwner:
+            messages.error(request, "You own this shared bucket.")
+            return redirect("research_environments")
         messages.info(
             request,
             "You accepted the shared bucket invitation! The bucket will be accessible in a few moments.",
@@ -667,13 +720,17 @@ def confirm_bucket_sharing(request):
         messages.error(request, "The invitation is either invalid or expired.")
         return redirect("research_environments")
 
-    invite = BucketSharingInvite.objects.select_related("owner").get(
-        token=token, is_revoked=False
-    )
+    try:
+        invite = services.get_sharing_invitation(
+            BucketSharingInvite, request.user, token
+        )
+    except InvitationNotAvailable:
+        invite = None
     context = {
         "token": token,
-        "invitation_owner": invite.owner,
-        "is_owner": request.user == invite.owner,
+        "invitation_owner": invite.owner if invite else None,
+        "is_owner": invite is not None and request.user == invite.owner,
+        "not_available_message": services.INVITATION_NOT_AVAILABLE_MESSAGE,
     }
     return render(request, "environment/manage_shared_bucket_invitation.html", context)
 
@@ -681,11 +738,20 @@ def confirm_bucket_sharing(request):
 @require_POST
 @login_required
 @cloud_identity_required
+@ownership.json_target_errors
 def leave_shared_environment(request):
-    data = json.loads(request.body)
+    data = ownership.json_body(request)
+    # Only a collaborator leaves: the workbench is listed for the user in a
+    # workspace they do not own.
+    workbench = ownership.workbench(
+        request,
+        data.get("gcp_project_id"),
+        service_account_name=data.get("service_account_name"),
+        role=ownership.COLLABORATOR,
+    )
     services.remove_workbench_collaborator(
-        workspace_project_id=data["gcp_project_id"],
-        service_account_name=data["service_account_name"],
+        workspace_project_id=workbench.workspace_name,
+        service_account_name=workbench.service_account_name,
         collaborator_email=request.user.cloud_identity.email,
     )
     return JsonResponse({})
@@ -694,13 +760,17 @@ def leave_shared_environment(request):
 @require_PATCH
 @login_required
 @cloud_identity_required
+@ownership.json_target_errors
 def stop_running_environment(request):
-    data = json.loads(request.body)
+    data = ownership.json_body(request)
+    workbench = ownership.workbench(
+        request, data.get("gcp_project_id"), instance_name=data.get("instance_name")
+    )
     services.stop_running_environment(
-        workbench_type=data["environment_type"],
-        workbench_resource_id=data["instance_name"],
+        workbench_type=workbench.type.value,
+        workbench_resource_id=workbench.gcp_identifier,
         user=request.user,
-        workspace_project_id=data["gcp_project_id"],
+        workspace_project_id=workbench.workspace_name,
     )
     return JsonResponse({})
 
@@ -708,14 +778,18 @@ def stop_running_environment(request):
 @require_PATCH
 @login_required
 @cloud_identity_required
+@ownership.json_target_errors
 def start_stopped_environment(request):
-    data = json.loads(request.body)
+    data = ownership.json_body(request)
+    workbench = ownership.workbench(
+        request, data.get("gcp_project_id"), instance_name=data.get("instance_name")
+    )
     services.start_stopped_environment(
         user=request.user,
-        workbench_type=data["environment_type"],
-        workbench_resource_id=data["instance_name"],
-        workspace_project_id=data["gcp_project_id"],
-        dataset_identifier=data.get("dataset_identifier"),
+        workbench_type=workbench.type.value,
+        workbench_resource_id=workbench.gcp_identifier,
+        workspace_project_id=workbench.workspace_name,
+        dataset_identifier=workbench.dataset_identifier,
     )
     return JsonResponse({})
 
@@ -723,15 +797,19 @@ def start_stopped_environment(request):
 @require_PATCH
 @login_required
 @cloud_identity_required
+@ownership.json_target_errors
 def change_environment_machine_type(request):
-    data = json.loads(request.body)
+    data = ownership.json_body(request)
+    workbench = ownership.workbench(
+        request, data.get("gcp_project_id"), instance_name=data.get("instance_name")
+    )
     try:
         services.change_environment_machine_type(
             user=request.user,
-            workspace_project_id=data["gcp_project_id"],
-            machine_type=data["machine_type"],
-            workbench_type=data["environment_type"],
-            workbench_resource_id=data["instance_name"],
+            workspace_project_id=workbench.workspace_name,
+            machine_type=data.get("machine_type"),
+            workbench_type=workbench.type.value,
+            workbench_resource_id=workbench.gcp_identifier,
         )
         return JsonResponse({})
     except ChangeEnvironmentInstanceTypeFailed as e:
@@ -741,13 +819,17 @@ def change_environment_machine_type(request):
 @require_DELETE
 @login_required
 @cloud_identity_required
+@ownership.json_target_errors
 def delete_environment(request):
-    data = json.loads(request.body)
+    data = ownership.json_body(request)
+    workbench = ownership.workbench(
+        request, data.get("gcp_project_id"), instance_name=data.get("instance_name")
+    )
     services.delete_environment(
         user=request.user,
-        workspace_project_id=data["gcp_project_id"],
-        workbench_type=data["environment_type"],
-        workbench_resource_id=data["instance_name"],
+        workspace_project_id=workbench.workspace_name,
+        workbench_type=workbench.type.value,
+        workbench_resource_id=workbench.gcp_identifier,
     )
     return JsonResponse({})
 
@@ -755,13 +837,17 @@ def delete_environment(request):
 @require_PATCH
 @login_required
 @cloud_identity_required
+@ownership.json_target_errors
 def renew_environment_certificate(request):
-    data = json.loads(request.body)
+    data = ownership.json_body(request)
+    workbench = ownership.workbench(
+        request, data.get("gcp_project_id"), instance_name=data.get("instance_name")
+    )
     try:
         services.renew_environment_certificate(
             user=request.user,
-            workspace_project_id=data["gcp_project_id"],
-            workbench_resource_id=data["instance_name"],
+            workspace_project_id=workbench.workspace_name,
+            workbench_resource_id=workbench.gcp_identifier,
         )
         return JsonResponse({})
     except RenewEnvironmentCertificateFailed as e:
@@ -778,12 +864,23 @@ def manage_collaborative_environment(
     service_account_name,
     project_id,
 ):
-    if not services.is_environment_owner(request.user, workbench_owner_username):
+    # The workbench comes from the user's own workspace list, never from the
+    # owner name or dataset in the URL.
+    try:
+        workbench = ownership.workbench(
+            request,
+            workspace_project_id,
+            service_account_name=service_account_name,
+            role=ownership.OWNER,
+        )
+    except (ownership.TargetNotFound, ownership.OwnershipListsUnavailable):
         messages.error(
             request,
             f"Failed to access {environment_name} management panel",
         )
         return redirect("research_environments")
+    workspace_project_id = workbench.workspace_name
+    service_account_name = workbench.service_account_name
 
     if request.method == "POST":
         action = request.POST.get("action")
@@ -792,8 +889,12 @@ def manage_collaborative_environment(
             collaborator_email = request.POST.get("collaborator_email")
             if collaborator_email:
                 try:
+                    if workbench.project is None:
+                        raise services.PublishedProjectAccessFailed(
+                            "Collaborators cannot be added to this workbench."
+                        )
                     services.check_collaborator_project_access(
-                        collaborator_email, project_id
+                        collaborator_email, str(workbench.project.id)
                     )
                     services.add_workbench_collaborator(
                         workspace_project_id=workspace_project_id,
@@ -817,6 +918,21 @@ def manage_collaborative_environment(
         elif action == "mark_notification_viewed":
             notification_id = request.POST.get("notification_id")
             if notification_id:
+                try:
+                    is_own = services.is_workbench_notification(
+                        workspace_project_id,
+                        service_account_name,
+                        notification_id,
+                    )
+                except WorkbenchCollaborationUnavailable as error:
+                    if request.headers.get("X-Requested-With") == "XMLHttpRequest":
+                        return JsonResponse(
+                            {"success": False, "error": str(error)}, status=503
+                        )
+                    messages.error(request, str(error))
+                    return redirect(request.path)
+                if not is_own:
+                    raise Http404()
                 success = services.mark_notification_as_viewed(notification_id)
                 if request.headers.get("X-Requested-With") == "XMLHttpRequest":
                     return JsonResponse({"success": success})
@@ -831,22 +947,32 @@ def manage_collaborative_environment(
                 return JsonResponse({"success": success})
             return redirect(request.path)
 
-    collaborators = services.get_workbench_collaborators(
-        workspace_project_id=workspace_project_id,
-        service_account_name=service_account_name,
-    )
+    collaborators, collaborators_error = [], None
+    try:
+        collaborators = services.get_workbench_collaborators(
+            workspace_project_id=workspace_project_id,
+            service_account_name=service_account_name,
+        )
+    except WorkbenchCollaborationUnavailable as error:
+        collaborators_error = str(error)
 
-    notifications = services.get_workbench_notifications(
-        workspace_project_id=workspace_project_id,
-        service_account_name=service_account_name,
-    )
+    notifications, notifications_error = [], None
+    try:
+        notifications = services.get_workbench_notifications(
+            workspace_project_id=workspace_project_id,
+            service_account_name=service_account_name,
+        )
+    except WorkbenchCollaborationUnavailable as error:
+        notifications_error = str(error)
 
     context = {
+        "collaborators_error": collaborators_error,
+        "notifications_error": notifications_error,
         "workspace_project_id": workspace_project_id,
-        "environment_name": environment_name,
+        "environment_name": workbench.gcp_identifier,
         "collaborators": collaborators,
         "notifications": notifications,
-        "workbench_owner_username": workbench_owner_username,
+        "workbench_owner_username": workbench.workbench_owner_username,
     }
 
     return render(request, "environment/manage_collaborative_environment.html", context)
@@ -855,12 +981,14 @@ def manage_collaborative_environment(
 @require_DELETE
 @login_required
 @cloud_identity_required
+@ownership.json_target_errors
 def delete_workspace(request):
-    data = json.loads(request.body)
+    data = ownership.json_body(request)
+    workspace = ownership.workspace(request, data.get("gcp_project_id"))
     services.delete_workspace(
         user=request.user,
-        gcp_project_id=data["gcp_project_id"],
-        billing_account_id=data["billing_account_id"],
+        gcp_project_id=workspace.gcp_project_id,
+        billing_account_id=workspace.gcp_billing_id,
     )
     return JsonResponse({})
 
@@ -868,12 +996,14 @@ def delete_workspace(request):
 @require_DELETE
 @login_required
 @cloud_identity_required
+@ownership.json_target_errors
 def delete_shared_workspace(request):
-    data = json.loads(request.body)
+    data = ownership.json_body(request)
+    shared_workspace = ownership.shared_workspace(request, data.get("gcp_project_id"))
     services.delete_shared_workspace(
         user=request.user,
-        gcp_project_id=data["gcp_project_id"],
-        billing_account_id=data["billing_account_id"],
+        gcp_project_id=shared_workspace.gcp_project_id,
+        billing_account_id=shared_workspace.gcp_billing_id,
     )
     return JsonResponse({})
 
@@ -883,33 +1013,46 @@ def delete_shared_workspace(request):
 @cloud_identity_required
 def delete_shared_bucket(request):
     data = json.loads(request.body)
-    services.delete_shared_bucket(bucket_name=data["bucket_name"])
+    bucket_name = data.get("bucket_name")
+    shared_workspaces_list = services.get_shared_workspaces_list(request.user)
+    if not services.is_shared_bucket_owner(shared_workspaces_list, bucket_name):
+        raise Http404()
+    services.delete_shared_bucket(bucket_name=bucket_name)
     return JsonResponse({})
 
 
 @require_GET
 @login_required
 @cloud_identity_required
+@ownership.json_target_errors
 def check_execution_status(request):
-    execution_resource_name = request.GET["execution_resource_name"]
-    execution = services.get_execution(execution_resource_name=execution_resource_name)
+    workflow = ownership.execution(request, request.GET.get("execution_resource_name"))
+    execution = services.get_execution(
+        execution_resource_name=workflow.execution_resource_name
+    )
     finished = execution.status != WorkflowStatus.IN_PROGRESS
     if finished:
         services.mark_workflow_as_finished(
-            execution_resource_name=execution_resource_name,
+            execution_resource_name=workflow.execution_resource_name,
         )
     return JsonResponse({"finished": finished})
 
 
+@require_POST
 @login_required
 @cloud_identity_required
 def generate_signed_url(request, bucket_name):
     filename = request.POST.get("filename")
-    size = request.POST.get("size")
+    try:
+        size = int(request.POST.get("size"))
+    except (TypeError, ValueError):
+        return JsonResponse({"error": "Invalid file size."}, status=400)
+    if not filename:
+        return JsonResponse({"error": "Missing file name."}, status=400)
 
     signed_url = services.generate_signed_url(
         bucket_name=bucket_name,
-        size=int(size),
+        size=size,
         filename=filename,
         user=request.user,
     )
@@ -934,10 +1077,15 @@ def get_shared_bucket_content(request, bucket_name):
     return render(request, "environment/shared_bucket_files.html", context=context)
 
 
+@require_POST
 @login_required
 @cloud_identity_required
 def create_shared_bucket_directory(request, bucket_name):
-    data = json.loads(request.body)
+    data = ownership.json_body(request)
+    if not isinstance(data.get("parent_path"), str):
+        return JsonResponse({"error": "Invalid folder."}, status=400)
+    if not isinstance(data.get("directory_name"), str) or not data["directory_name"]:
+        return JsonResponse({"error": "Missing folder name."}, status=400)
     services.create_shared_bucket_directory(
         bucket_name=bucket_name,
         parent_path=data["parent_path"],
@@ -962,6 +1110,10 @@ def delete_shared_bucket_content(request, bucket_name):
 @login_required
 @cloud_identity_required
 def get_quotas(request, workspace_project_id):
+    # The workspace list links quotas only for workspaces the user owns.
+    workspace_project_id = ownership.workspace(
+        request, workspace_project_id, role=ownership.OWNER
+    ).gcp_project_id
     quotas_data_list = services.list_quotas_data(workspace_project_id)
     context = {"quotas": quotas_data_list, "workspace_project_id": workspace_project_id}
 
@@ -1190,6 +1342,18 @@ def get_datasets_monitoring_data(request):
 def update_workspace_billing_account(
     request, workspace_project_id, current_billing_account_id
 ):
+    try:
+        # A workspace the user owns, or a member's workspace without billing.
+        workspace_project_id = ownership.billable_workspace(
+            request, workspace_project_id
+        ).gcp_project_id
+    except (ownership.TargetNotFound, ownership.OwnershipListsUnavailable):
+        # Raised errors are rendered by try_except_context_decorator; redirect
+        # with a message instead so the refusal is explicit.
+        messages.error(
+            request, "You cannot change the billing account of this workspace."
+        )
+        return redirect("research_environments")
     billing_accounts_list = services.get_billing_accounts_list(request.user)
 
     if request.method == "POST":

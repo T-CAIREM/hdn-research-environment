@@ -38,7 +38,9 @@
         <a href="#" id="clear-notifications" class="clear-all-btn text-muted">Clear all</a>
       </div>
       <div id="notification-container">
-        {% if notifications %}
+        {% if notifications_error %}
+          <div class="no-notifications text-danger" role="alert">{{ notifications_error }}</div>
+        {% elif notifications %}
           {% for notification in notifications %}
             <div class="notification-item notification-error" data-id="{{ notification.id }}">
               <span class="notification-delete" data-id="{{ notification.id }}">×</span>
@@ -109,6 +111,9 @@
                 </div>
               </div>
             </li>
+              {% if collaborators_error %}
+                <li class="list-group-item text-danger" role="alert">{{ collaborators_error }}</li>
+              {% endif %}
               {% for collaborator in collaborators %}
                 {% if collaborator|lower != user.cloud_identity.email|lower %}
                   {% with has_collaborators=True %}
@@ -148,6 +153,22 @@
     const notificationsToggle = document.getElementById('notifications-toggle');
     const notificationPanel = document.getElementById('notification-panel');
     const clearAllNotificationsBtn = document.getElementById('clear-notifications');
+
+    // A request the server did not complete leaves the panel as it was and
+    // says so.
+    function showNotificationError(text) {
+      const notice = document.createElement('div');
+      notice.className = 'text-danger small notification-error-notice';
+      notice.setAttribute('role', 'alert');
+      notice.textContent = text;
+      notificationContainer.prepend(notice);
+    }
+
+    function succeeded(response) {
+      return response.json()
+        .catch(() => ({}))
+        .then(data => response.ok && data.success !== false);
+    }
 
     function updateNotificationCount() {
       const count = document.querySelectorAll('.notification-item').length;
@@ -193,7 +214,15 @@
             'X-Requested-With': 'XMLHttpRequest'
           }
         })
-        .then(response => {
+        .then(succeeded)
+        .catch(() => false)
+        .then(ok => {
+          if (!ok) {
+            this.innerHTML = originalContent;
+            this.style.cursor = 'pointer';
+            showNotificationError('The notification could not be updated. Please try again.');
+            return;
+          }
           notificationItem.remove();
           updateNotificationCount();
 
@@ -222,11 +251,17 @@
           'X-Requested-With': 'XMLHttpRequest'
         }
       })
-      .then(response => {
-        notificationContainer.innerHTML = '<div class="no-notifications">No notifications</div>';
-        notificationBadge.style.display = 'none';
+      .then(succeeded)
+      .catch(() => false)
+      .then(ok => {
         this.innerHTML = originalContent;
         this.style.cursor = 'pointer';
+        if (!ok) {
+          showNotificationError('The notifications could not be cleared. Please try again.');
+          return;
+        }
+        notificationContainer.innerHTML = '<div class="no-notifications">No notifications</div>';
+        notificationBadge.style.display = 'none';
       })
     });
 

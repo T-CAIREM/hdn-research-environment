@@ -1,4 +1,6 @@
 import uuid
+
+import requests
 from datetime import timedelta
 from unittest import skipIf
 from unittest.mock import MagicMock, patch, Mock
@@ -25,7 +27,9 @@ from environment.exceptions import (
     StartEnvironmentFailed,
     StopEnvironmentFailed,
     GetBillingAccountsListFailed,
+    InvitationNotAvailable,
     InvitedUserIsAccountOwner,
+    WorkbenchCollaborationUnavailable,
     PublishedProjectAccessFailed,
 )
 from environment.models import (
@@ -63,6 +67,7 @@ from environment.services import (
     draft_upload_agreement_accepted,
     resolve_selectable_project,
     get_workbench_collaborators,
+    get_workbench_notifications,
     add_workbench_collaborator,
     remove_workbench_collaborator,
 )
@@ -547,43 +552,33 @@ class ConsumeBillingAccountSharingTokenTestCase(TestCase):
         self.user2 = create_user_with_cloud_identity(
             "abc", "abc@healthdatanexus.ai", "bar"
         )
-
-    @patch("environment.models.BillingAccountSharingInvite.objects.get")
-    def test_assigns_user_to_invite_and_saves(self, mock_get_billing_invite):
-        mock_invite = Mock(spec=BillingAccountSharingInvite)
-        mock_invite.owner = self.user
-        mock_invite.user = None
-        mock_get_billing_invite.return_value = mock_invite
-
-        result = consume_billing_account_sharing_token(self.user2, "token-123")
-
-        mock_get_billing_invite.assert_called_once_with(
-            token="token-123", is_revoked=False
+        self.invite = BillingAccountSharingInvite.objects.create(
+            owner=self.user,
+            user_contact_email=self.user2.cloud_identity.email,
+            billing_account_id="012345-6789AB-CDEF01",
         )
-        self.assertEqual(result, mock_invite)
-        self.assertEqual(mock_invite.user, self.user2)
 
-    @patch("environment.models.BillingAccountSharingInvite.objects.get")
-    def test_raises_if_invited_user_is_owner(self, mock_get_billing_invite):
-        mock_invite = Mock(spec=BillingAccountSharingInvite)
-        mock_invite.owner = self.user
-        mock_get_billing_invite.return_value = mock_invite
+    def test_assigns_the_invited_user(self):
+        result = consume_billing_account_sharing_token(self.user2, self.invite.token)
+
+        self.assertEqual(result, self.invite)
+        self.invite.refresh_from_db()
+        self.assertEqual(self.invite.user, self.user2)
+
+    def test_raises_if_invited_user_is_owner(self):
+        self.invite.user_contact_email = self.user.email
+        self.invite.save()
 
         with self.assertRaises(InvitedUserIsAccountOwner):
-            consume_billing_account_sharing_token(self.user, "token-123")
+            consume_billing_account_sharing_token(self.user, self.invite.token)
 
-        mock_invite.save.assert_not_called()
+        self.invite.refresh_from_db()
+        self.assertIsNone(self.invite.user)
 
-    @patch("environment.models.BillingAccountSharingInvite.objects.get")
-    def test_raises_if_token_not_found(self, mock_get_billing_invite):
-        mock_get_billing_invite.side_effect = BillingAccountSharingInvite.DoesNotExist
-
-        with self.assertRaises(BillingAccountSharingInvite.DoesNotExist):
-            consume_billing_account_sharing_token(self.user, "token-123")
-
-        mock_get_billing_invite.assert_called_once_with(
-            token="token-123", is_revoked=False
-        )
+    def test_raises_if_token_not_found(self):
+        for token in ("token-123", uuid.uuid4()):
+            with self.assertRaises(InvitationNotAvailable):
+                consume_billing_account_sharing_token(self.user2, token)
 
 
 class ConsumeBucketSharingTokenTestCase(TestCase):
@@ -592,58 +587,48 @@ class ConsumeBucketSharingTokenTestCase(TestCase):
         self.user2 = create_user_with_cloud_identity(
             "abc", "abc@healthdatanexus.ai", "bar"
         )
-
-    @patch("environment.models.BucketSharingInvite.objects.get")
-    @patch("environment.api.share_bucket")
-    def test_assigns_user_to_invite_and_saves(
-        self, mock_share_bucket, mock_get_bucket_invite
-    ):
-        mock_invite = Mock(spec=BucketSharingInvite)
-        mock_invite.owner = self.user
-        mock_invite.user = None
-        mock_get_bucket_invite.return_value = mock_invite
-
-        result = consume_bucket_sharing_token(self.user2, "token-123")
-
-        mock_get_bucket_invite.assert_called_once_with(
-            token="token-123", is_revoked=False
+        self.invite = BucketSharingInvite.objects.create(
+            owner=self.user,
+            user_contact_email=self.user2.cloud_identity.email,
+            shared_bucket_name="bucket",
+            shared_workspace_name="sharing-workspace",
+            permissions="read",
         )
+
+    @patch("environment.api.share_bucket")
+    def test_shares_with_the_invited_user_and_consumes(self, mock_share_bucket):
+        mock_share_bucket.return_value = Mock(ok=True)
+
+        result = consume_bucket_sharing_token(self.user2, str(self.invite.token))
+
         mock_share_bucket.assert_called_once_with(
-            owner_email=mock_invite.owner.cloud_identity.email,
-            user_email=mock_invite.user.cloud_identity.email,
-            bucket_name=mock_invite.shared_bucket_name,
-            workspace_project_id=mock_invite.shared_workspace_name,
-            permissions=mock_invite.permissions,
+            owner_email=self.user.cloud_identity.email,
+            user_email=self.user2.cloud_identity.email,
+            bucket_name="bucket",
+            workspace_project_id="sharing-workspace",
+            permissions="read",
         )
-
-        self.assertEqual(result, mock_invite)
-        self.assertEqual(mock_invite.user, self.user2)
+        self.assertEqual(result, self.invite)
+        self.invite.refresh_from_db()
+        self.assertEqual(self.invite.user, self.user2)
+        self.assertTrue(self.invite.is_consumed)
 
     @patch("environment.api.share_bucket")
-    @patch("environment.models.BucketSharingInvite.objects.get")
-    def test_raises_if_invited_user_is_owner(
-        self, mock_get_bucket_invite, mock_share_bucket
-    ):
-        mock_invite = Mock(spec=BucketSharingInvite)
-        mock_invite.owner = self.user
-        mock_get_bucket_invite.return_value = mock_invite
-        # Note: consume_bucket_sharing_token does not check if user is the owner —
-        # it calls share_bucket regardless. This test verifies the current behavior.
-        consume_bucket_sharing_token(self.user, "token-123")
+    def test_raises_if_invited_user_is_owner(self, mock_share_bucket):
+        self.invite.user_contact_email = self.user.email
+        self.invite.save()
 
-        mock_share_bucket.assert_called_once()
-        mock_invite.save.assert_called_once()
+        with self.assertRaises(InvitedUserIsAccountOwner):
+            consume_bucket_sharing_token(self.user, self.invite.token)
 
-    @patch("environment.models.BucketSharingInvite.objects.get")
-    def test_raises_if_token_not_found(self, mock_get_bucket_invite):
-        mock_get_bucket_invite.side_effect = BucketSharingInvite.DoesNotExist
+        mock_share_bucket.assert_not_called()
 
-        with self.assertRaises(BucketSharingInvite.DoesNotExist):
-            consume_bucket_sharing_token(self.user, "token-123")
-
-        mock_get_bucket_invite.assert_called_once_with(
-            token="token-123", is_revoked=False
-        )
+    @patch("environment.api.share_bucket")
+    def test_raises_if_token_not_found(self, mock_share_bucket):
+        for token in ("token-123", uuid.uuid4(), None):
+            with self.assertRaises(InvitationNotAvailable):
+                consume_bucket_sharing_token(self.user2, token)
+        mock_share_bucket.assert_not_called()
 
 
 class RevokeBillingAccountSharingTestCase(TestCase):
@@ -654,27 +639,42 @@ class RevokeBillingAccountSharingTestCase(TestCase):
         )
 
     @patch("environment.api.revoke_billing_account_access")
-    @patch("environment.models.BillingAccountSharingInvite.objects.select_related")
-    def test_revokes_access_from_user(
-        self, mock_select_related, mock_revoke_billing_account_access
-    ):
-        mock_invite = Mock(spec=BillingAccountSharingInvite)
-        mock_invite.owner = self.user
-        mock_invite.user = self.user2
-        mock_invite.is_consumed = True
-        mock_invite.billing_account_id = "billing-id"
-        mock_select_related.return_value.get.return_value = mock_invite
-        mock_revoke_billing_account_access.return_value = ""
-
-        revoke_billing_account_access(1)
-
-        mock_select_related.assert_called_once_with(
-            "owner__cloud_identity", "user__cloud_identity"
+    def test_revokes_access_from_user(self, mock_revoke_billing_account_access):
+        mock_revoke_billing_account_access.return_value = Mock(ok=True)
+        invite = BillingAccountSharingInvite.objects.create(
+            owner=self.user,
+            user=self.user2,
+            user_contact_email=self.user2.email,
+            billing_account_id="012345-6789AB-CDEF01",
+            is_consumed=True,
         )
-        mock_select_related.return_value.get.assert_called_once_with(pk=1)
-        mock_invite.save.assert_called_once()
-        self.assertTrue(mock_invite.is_revoked)
-        mock_revoke_billing_account_access.assert_called_once()
+
+        revoke_billing_account_access(invite.pk)
+
+        invite.refresh_from_db()
+        self.assertTrue(invite.is_revoked)
+        mock_revoke_billing_account_access.assert_called_once_with(
+            owner_email=self.user.cloud_identity.email,
+            user_email=self.user2.cloud_identity.email,
+            billing_account_id="012345-6789AB-CDEF01",
+        )
+
+    @patch("environment.api.revoke_billing_account_access")
+    def test_unconsumed_invite_is_revoked_without_an_api_call(
+        self, mock_revoke_billing_account_access
+    ):
+        invite = BillingAccountSharingInvite.objects.create(
+            owner=self.user,
+            user=self.user2,
+            user_contact_email=self.user2.email,
+            billing_account_id="012345-6789AB-CDEF01",
+        )
+
+        revoke_billing_account_access(invite.pk)
+
+        invite.refresh_from_db()
+        self.assertTrue(invite.is_revoked)
+        mock_revoke_billing_account_access.assert_not_called()
 
 
 class RevokeBucketSharingTestCase(TestCase):
@@ -684,27 +684,30 @@ class RevokeBucketSharingTestCase(TestCase):
             "abc", "abc@healthdatanexus.ai", "bar"
         )
 
-    @patch("environment.api.revoke_shared_bucket_access")
-    @patch("environment.models.BucketSharingInvite.objects.select_related")
-    def test_revokes_access_from_user(
-        self, mock_select_related, mock_api_revoke_shared_bucket_access
-    ):
-        mock_invite = Mock(spec=BucketSharingInvite)
-        mock_invite.owner = self.user
-        mock_invite.user = self.user2
-        mock_invite.is_consumed = True
-        mock_invite.bucket_id = "bucket-123"
-        mock_select_related.return_value.get.return_value = mock_invite
-        mock_api_revoke_shared_bucket_access.return_value = ""
-
-        revoke_shared_bucket_access(1)
-
-        mock_select_related.assert_called_once_with(
-            "owner__cloud_identity", "user__cloud_identity"
+    def make_invite(self, consumed=True):
+        return BucketSharingInvite.objects.create(
+            owner=self.user,
+            user=self.user2,
+            user_contact_email=self.user2.email,
+            shared_bucket_name="bucket-123",
+            shared_workspace_name="sharing-123",
+            is_consumed=consumed,
         )
-        mock_select_related.return_value.get.assert_called_once_with(pk=1)
-        mock_invite.save.assert_called_once()
-        self.assertTrue(mock_invite.is_revoked)
+
+    @patch("environment.api.revoke_shared_bucket_access")
+    def test_revokes_access_from_user(self, mock_api_revoke_shared_bucket_access):
+        mock_api_revoke_shared_bucket_access.return_value = Mock(ok=True)
+        invite = self.make_invite()
+
+        revoke_shared_bucket_access(invite.pk)
+
+        mock_api_revoke_shared_bucket_access.assert_called_once_with(
+            owner_email=self.user.cloud_identity.email,
+            user_email=self.user2.cloud_identity.email,
+            bucket_name="bucket-123",
+        )
+        invite.refresh_from_db()
+        self.assertTrue(invite.is_revoked)
 
 
 class CreateSharedWorkspaceTestCase(TestCase):
@@ -1038,37 +1041,38 @@ class GetWorkbenchCollaboratorsTestCase(TestCase):
         )
 
     @patch("environment.api.get_workbench_collaborators")
-    def test_returns_empty_list_and_logs_on_api_error(
+    def test_an_error_answer_is_raised_not_returned_as_empty(
         self, mock_get_workbench_collaborators
     ):
-        mock_response = Mock()
-        mock_response.ok = False
-        mock_response.json.return_value = {"error": "Something broke"}
-        mock_get_workbench_collaborators.return_value = mock_response
+        for ok, payload in (
+            (False, {"error": "Something broke"}),
+            (False, ValueError("invalid JSON")),
+            (True, {"unexpected": []}),
+            (True, ["not", "an", "object"]),
+        ):
+            mock_response = Mock()
+            mock_response.ok = ok
+            mock_response.status_code = 200 if ok else 500
+            if isinstance(payload, Exception):
+                mock_response.json.side_effect = payload
+            else:
+                mock_response.json.return_value = payload
+            mock_get_workbench_collaborators.return_value = mock_response
+            with self.assertRaises(WorkbenchCollaborationUnavailable):
+                get_workbench_collaborators(
+                    workspace_project_id="proj-abc",
+                    service_account_name="sa-abc",
+                )
 
-        result = get_workbench_collaborators(
-            workspace_project_id="proj-abc",
-            service_account_name="sa-abc",
-        )
-
-        self.assertEqual(result, [])
-
-    @patch("environment.services.logger")
-    @patch("environment.api.get_workbench_collaborators")
-    def test_returns_empty_list_when_invalid_json(
-        self, mock_get_workbench_collaborators, mock_logger
-    ):
-        mock_response = Mock()
-        mock_response.ok = False
-        mock_response.json.side_effect = ValueError("invalid JSON")
-        mock_get_workbench_collaborators.return_value = mock_response
-
-        result = get_workbench_collaborators(
-            workspace_project_id="proj-abc",
-            service_account_name="sa-abc",
-        )
-
-        self.assertEqual(result, [])
+    @patch(
+        "environment.api.get_workbench_notifications",
+        side_effect=requests.exceptions.ConnectionError(),
+    )
+    def test_notifications_that_cannot_be_read_are_raised(self, _mock):
+        with self.assertRaises(WorkbenchCollaborationUnavailable):
+            get_workbench_notifications(
+                workspace_project_id="proj-abc", service_account_name="sa-abc"
+            )
 
 
 class AddWorkbenchCollaboratorTestCase(TestCase):

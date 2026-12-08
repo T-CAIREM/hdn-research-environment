@@ -296,8 +296,8 @@ urlpatterns = [
     ),
     path(
         "api/billing/confirm",
-        react_views.confirm_bucket_sharing,
-        name="react_views.confirm_bucket_sharing",
+        react_views.confirm_billing_account_sharing,
+        name="react_views.confirm_billing_account_sharing",
     ),
     path(
         "api/billing/revoke/<billing_account_id>",

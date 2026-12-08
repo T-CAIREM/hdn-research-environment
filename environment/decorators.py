@@ -1,3 +1,4 @@
+import json
 import logging
 from functools import wraps
 from typing import Callable
@@ -9,7 +10,7 @@ from django.shortcuts import render
 from django.contrib import messages
 from django.contrib.auth.decorators import permission_required
 from django.db.models import Model
-from django.http import HttpRequest, HttpResponse
+from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.shortcuts import redirect
 from django.views.decorators.http import require_http_methods
 
@@ -87,6 +88,47 @@ billing_account_required = _redirect_view_if_user(
     "research_environments",
     "You have to have access to at least one billing account in order to create a workspace. Visit the Billing tab for more information.",
 )
+
+
+CLIENT_USER_ID_FIELD = "user_id"
+
+
+def _client_supplied_user_ids(request: HttpRequest) -> list:
+    """Every `user_id` the client sent, in the query string or a JSON body."""
+    supplied = request.GET.getlist(CLIENT_USER_ID_FIELD)
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        try:
+            body = json.loads(request.body or b"null")
+        except (ValueError, UnicodeDecodeError):
+            body = None
+        if isinstance(body, dict) and CLIENT_USER_ID_FIELD in body:
+            supplied.append(body[CLIENT_USER_ID_FIELD])
+        if request.content_type in (
+            "application/x-www-form-urlencoded",
+            "multipart/form-data",
+        ):
+            supplied.extend(request.POST.getlist(CLIENT_USER_ID_FIELD))
+    return [value for value in supplied if value not in (None, "")]
+
+
+def session_user_only(view: View) -> View:
+    """The acting user is always the signed-in user (`request.user`).
+
+    A client may still send `user_id`, but only its own: any other value is
+    refused with 403 before the view runs, so no view can act for someone else.
+    """
+
+    @wraps(view)
+    def wrapped_view(request: HttpRequest, *args, **kwargs) -> HttpResponse:
+        own_id = str(getattr(request.user, "pk", None))
+        if any(str(value) != own_id for value in _client_supplied_user_ids(request)):
+            return JsonResponse(
+                {"error": "user_id does not match the signed-in user"}, status=403
+            )
+        return view(request, *args, **kwargs)
+
+    wrapped_view.session_user_only = True
+    return wrapped_view
 
 
 require_PATCH = require_http_methods(["PATCH"])

@@ -1,5 +1,5 @@
 {% load i18n %}{% autoescape off %}{% filter wordwrap:70 %}
-
+{% if projects %}
 Your access to a dataset for which you have running research environments has expired.
 
 Affected environments:
@@ -8,7 +8,12 @@ Affected environments:
 {% endfor %}
 
 The environments will get automatically destroyed in 2 weeks.
-
+{% endif %}{% if removed_collaboration_projects %}
+Your access to a dataset used by shared environments you collaborated on has expired, so you have been removed from them:
+{% for project in removed_collaboration_projects %}
+    - {{ project|default_if_none:"A project that is no longer available" }}
+{% endfor %}
+{% endif %}
 {{ signature }}
 
 {% endfilter %}{% endautoescape %}
