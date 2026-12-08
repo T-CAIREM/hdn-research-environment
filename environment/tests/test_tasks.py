@@ -16,6 +16,11 @@ from environment.entities import (
     Region,
     ResearchEnvironment,
 )
+from environment.exceptions import (
+    DeleteEnvironmentFailed,
+    RemoveWorkbenchCollaboratorFailed,
+    StopEnvironmentFailed,
+)
 from environment.mailers import send_environment_access_expired
 from environment.tasks import (
     stop_environments_with_expired_access,
@@ -44,12 +49,13 @@ def _environment(
     gcp_identifier: str,
     dataset_identifier: str = "demoproject100",
     status: EnvironmentStatus = EnvironmentStatus.RUNNING,
+    workspace_name: str = "proj-123",
 ) -> ResearchEnvironment:
     return ResearchEnvironment(
         gcp_identifier=gcp_identifier,
         dataset_identifier=dataset_identifier,
         url=None,
-        workspace_name="proj-123",
+        workspace_name=workspace_name,
         status=status,
         cpu=2,
         memory=8,
@@ -83,11 +89,20 @@ class StopEnvironmentsWithExpiredAccessTestCase(TestCase):
     def setUp(self):
         self.user = create_user_with_cloud_identity()
 
-    def _run(self, pairs):
+    def _run(self, pairs, collaborations=(), stop_errors=(), remove_errors=()):
         with patch(
             "environment.tasks.get_environment_project_pairs_with_expired_access",
             return_value=pairs,
-        ), patch("environment.tasks.stop_running_environment") as mock_stop, patch(
+        ), patch(
+            "environment.tasks.get_collaborations_with_expired_access",
+            return_value=list(collaborations),
+        ), patch(
+            "environment.tasks.stop_running_environment",
+            side_effect=list(stop_errors) or None,
+        ) as mock_stop, patch(
+            "environment.tasks.remove_workbench_collaborator",
+            side_effect=list(remove_errors) or None,
+        ) as self.mock_remove, patch(
             "environment.tasks.send_environment_access_expired"
         ) as mock_mail, patch(
             "environment.tasks.terminate_environments_if_access_still_expired"
@@ -110,7 +125,9 @@ class StopEnvironmentsWithExpiredAccessTestCase(TestCase):
         mock_stop, mock_mail, mock_terminate = self._run([(environment, project)])
 
         self._assert_stopped(mock_stop, "wb-published")
-        mock_mail.assert_called_once_with(self.user, (project,))
+        mock_mail.assert_called_once_with(
+            self.user, [project], removed_collaboration_projects=[]
+        )
         self.assertEqual(
             mock_terminate.call_args.args, (self.user.id, ["wb-published"])
         )
@@ -122,7 +139,9 @@ class StopEnvironmentsWithExpiredAccessTestCase(TestCase):
         mock_stop, mock_mail, mock_terminate = self._run([(environment, project)])
 
         self._assert_stopped(mock_stop, "wb-draft")
-        mock_mail.assert_called_once_with(self.user, (project,))
+        mock_mail.assert_called_once_with(
+            self.user, [project], removed_collaboration_projects=[]
+        )
         self.assertEqual(mock_terminate.call_args.args, (self.user.id, ["wb-draft"]))
 
     def test_stops_an_environment_whose_draft_vanished(self):
@@ -132,7 +151,9 @@ class StopEnvironmentsWithExpiredAccessTestCase(TestCase):
         mock_stop, mock_mail, mock_terminate = self._run([(environment, None)])
 
         self._assert_stopped(mock_stop, "wb-gone")
-        mock_mail.assert_called_once_with(self.user, (None,))
+        mock_mail.assert_called_once_with(
+            self.user, [None], removed_collaboration_projects=[]
+        )
         self.assertEqual(mock_terminate.call_args.args, (self.user.id, ["wb-gone"]))
 
     def test_schedules_termination_in_fourteen_days(self):
@@ -161,6 +182,85 @@ class StopEnvironmentsWithExpiredAccessTestCase(TestCase):
         mock_stop.assert_not_called()
         mock_mail.assert_not_called()
         mock_terminate.assert_not_called()
+        self.mock_remove.assert_not_called()
+
+    def test_removes_the_user_from_a_shared_workbench_and_leaves_it_running(self):
+        shared = _environment("wb-shared", workspace_name="proj-other")
+        shared.service_account_name = "wb-shared-sa"
+        project = _project("publishedproject", "Shared Project 1.0")
+
+        mock_stop, mock_mail, mock_terminate = self._run(
+            [], collaborations=[(shared, project)]
+        )
+
+        self.mock_remove.assert_called_once_with(
+            workspace_project_id="proj-other",
+            service_account_name="wb-shared-sa",
+            collaborator_email=self.user.cloud_identity.email,
+        )
+        mock_stop.assert_not_called()
+        mock_terminate.assert_not_called()
+        mock_mail.assert_called_once_with(
+            self.user, [], removed_collaboration_projects=[project]
+        )
+
+    def test_owned_and_shared_workbenches_in_one_run(self):
+        owned = _environment("wb-owned")
+        shared = _environment("wb-shared", workspace_name="proj-other")
+        shared.service_account_name = "wb-shared-sa"
+
+        mock_stop, _mock_mail, mock_terminate = self._run(
+            [(owned, Mock())], collaborations=[(shared, Mock())]
+        )
+
+        self._assert_stopped(mock_stop, "wb-owned")
+        self.mock_remove.assert_called_once()
+        self.assertEqual(mock_terminate.call_args.args, (self.user.id, ["wb-owned"]))
+
+    def test_a_refused_stop_does_not_abort_the_run(self):
+        first = _environment("wb-first")
+        second = _environment("wb-second")
+        shared = _environment("wb-shared", workspace_name="proj-other")
+        shared.service_account_name = "wb-shared-sa"
+
+        with self.assertLogs("environment.tasks", level="ERROR") as logs:
+            mock_stop, mock_mail, mock_terminate = self._run(
+                [(first, Mock()), (second, Mock())],
+                collaborations=[(shared, Mock())],
+                stop_errors=[StopEnvironmentFailed("not_authorized"), None],
+            )
+
+        self.assertEqual(
+            [c.kwargs["workbench_resource_id"] for c in mock_stop.call_args_list],
+            ["wb-first", "wb-second"],
+        )
+        self.mock_remove.assert_called_once()
+        mock_mail.assert_called_once()
+        # Both stay queued: termination checks each one again.
+        self.assertEqual(
+            mock_terminate.call_args.args, (self.user.id, ["wb-first", "wb-second"])
+        )
+        self.assertIn("wb-first", logs.output[0])
+
+    def test_a_failed_removal_does_not_abort_the_run(self):
+        first = _environment("wb-shared-1", workspace_name="proj-a")
+        first.service_account_name = "sa-1"
+        second = _environment("wb-shared-2", workspace_name="proj-b")
+        second.service_account_name = "sa-2"
+        second_project = _project("publishedproject", "Second")
+
+        with self.assertLogs("environment.tasks", level="ERROR"):
+            _mock_stop, mock_mail, _mock_terminate = self._run(
+                [],
+                collaborations=[(first, Mock()), (second, second_project)],
+                remove_errors=[RemoveWorkbenchCollaboratorFailed("not_found"), None],
+            )
+
+        self.assertEqual(self.mock_remove.call_count, 2)
+        # Only the removal that happened is reported to the user.
+        mock_mail.assert_called_once_with(
+            self.user, [], removed_collaboration_projects=[second_project]
+        )
 
 
 @skipIf(
@@ -174,15 +274,34 @@ class TerminateEnvironmentsIfAccessStillExpiredTestCase(TestCase):
     def setUp(self):
         self.user = create_user_with_cloud_identity()
 
-    def _run(self, pairs, previously_stopped):
+    def _run(self, pairs, previously_stopped, delete_errors=()):
         with patch(
             "environment.tasks.get_environment_project_pairs_with_expired_access",
             return_value=pairs,
-        ), patch("environment.tasks.delete_environment") as mock_delete:
+        ), patch(
+            "environment.tasks.delete_environment",
+            side_effect=list(delete_errors) or None,
+        ) as mock_delete:
             terminate_environments_if_access_still_expired.now(
                 self.user.id, previously_stopped
             )
         return mock_delete
+
+    def test_a_refused_delete_does_not_abort_the_run(self):
+        pairs = [
+            (_environment("wb-first"), Mock()),
+            (_environment("wb-second"), Mock()),
+        ]
+        with self.assertLogs("environment.tasks", level="ERROR"):
+            mock_delete = self._run(
+                pairs,
+                ["wb-first", "wb-second"],
+                delete_errors=[DeleteEnvironmentFailed("not_found"), None],
+            )
+        self.assertEqual(
+            mock_delete.call_args_list,
+            [self._expected_call("wb-first"), self._expected_call("wb-second")],
+        )
 
     def _expected_call(self, gcp_identifier):
         return call(
@@ -296,6 +415,14 @@ def _json_response(body) -> Mock:
     return response
 
 
+def _error_response(status_code, body) -> Mock:
+    response = Mock(
+        ok=False, status_code=status_code, content=b"{}", url="", text="", headers={}
+    )
+    response.json.return_value = body
+    return response
+
+
 class ExpiredAccessFixtureMixin:
     """A workspaces response with every shape #187 tripped over, backed by
     real PublishedProject rows (no mocked access method)."""
@@ -353,6 +480,28 @@ class ExpiredAccessFixtureMixin:
             task.params() for task in Task.objects.filter(task_name=self.TERMINATE_TASK)
         ]
 
+    def _add_shared_workbench(self):
+        """A collaborative workbench on the expired dataset, in a workspace
+        another user owns, shared with this user."""
+        shared = _workbench_payload(
+            "wb-collaborative", _project_data_group(self.expired_project)
+        )
+        shared["workbench_type"] = "collaborative"
+        shared["service_account_name"] = "wb-collaborative-sa"
+        workspaces = self._workspaces()
+        workspaces.append(
+            {
+                "type": "Workspace",
+                "gcp_project_id": "proj-other",
+                "status": "created",
+                "is_owner": False,
+                "billing_info": None,
+                "service_errors": [],
+                "workbenches": [shared],
+            }
+        )
+        self.mock_get_workspace_list.return_value = _json_response(workspaces)
+
 
 @skipIf(
     not settings.ENABLE_CLOUD_RESEARCH_ENVIRONMENTS,
@@ -403,6 +552,76 @@ class ExpiredAccessEnforceRegressionTestCase(ExpiredAccessFixtureMixin, TestCase
             workbench_resource_id="wb-expired",
         )
 
+    @patch("environment.services.api.remove_workbench_collaborators")
+    @patch("environment.services.api.delete_workbench")
+    @patch("environment.services.api.stop_workbench")
+    def test_collaborator_is_removed_and_the_owners_workbench_left_running(
+        self, mock_stop_workbench, mock_delete_workbench, mock_remove
+    ):
+        mock_stop_workbench.return_value = _json_response({"workflow_id": "wf-stop"})
+        mock_delete_workbench.return_value = _json_response(
+            {"workflow_id": "wf-delete"}
+        )
+        mock_remove.return_value = _json_response({})
+        self._add_shared_workbench()
+
+        stop_environments_with_expired_access.now(self.user.id)
+        terminate_environments_if_access_still_expired.now(
+            self.user.id, ["wb-expired", "wb-collaborative"]
+        )
+
+        mock_remove.assert_called_once_with(
+            workspace_project_id="proj-other",
+            service_account_name="wb-collaborative-sa",
+            collaborators=[self.user.cloud_identity.email],
+        )
+        self.assertEqual(
+            [
+                c.kwargs["workbench_resource_id"]
+                for c in mock_stop_workbench.call_args_list
+            ],
+            ["wb-expired"],
+        )
+        self.assertEqual(
+            [
+                c.kwargs["workbench_resource_id"]
+                for c in mock_delete_workbench.call_args_list
+            ],
+            ["wb-expired"],
+        )
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn("removed from them", mail.outbox[0].body)
+        self.assertEqual(
+            self._queued_terminations(), [([self.user.id, ["wb-expired"]], {})]
+        )
+
+    @patch("environment.services.api.remove_workbench_collaborators")
+    @patch("environment.services.api.stop_workbench")
+    def test_an_api_refusal_for_one_workbench_does_not_abort_the_run(
+        self, mock_stop_workbench, mock_remove
+    ):
+        mock_stop_workbench.return_value = _error_response(
+            403, {"error": "not_authorized", "message": "Not the owner."}
+        )
+        mock_remove.return_value = _error_response(
+            404, {"error": "not_found", "message": "No such workbench."}
+        )
+        self._add_shared_workbench()
+
+        with self.assertLogs("environment.tasks", level="ERROR") as logs:
+            stop_environments_with_expired_access.now(self.user.id)
+
+        mock_stop_workbench.assert_called_once()
+        mock_remove.assert_called_once()
+        self.assertEqual(len(logs.output), 2)
+        # The run carried on: the user is mailed about the owned workbench and
+        # its termination is queued; the failed removal is not reported.
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertNotIn("removed from them", mail.outbox[0].body)
+        self.assertEqual(
+            self._queued_terminations(), [([self.user.id, ["wb-expired"]], {})]
+        )
+
 
 @skipIf(
     not settings.ENABLE_CLOUD_RESEARCH_ENVIRONMENTS,
@@ -437,6 +656,19 @@ class ExpiredAccessDryRunTestCase(ExpiredAccessFixtureMixin, TestCase):
             f'"project": "publishedproject:{self.expired_project.pk}"', output
         )
         self.assertNotIn("wb-open", output)
+
+    @DRY_RUN
+    @patch("environment.services.api.remove_workbench_collaborators")
+    def test_collaborator_removal_only_logs(self, mock_remove):
+        self._add_shared_workbench()
+        with self.assertLogs("environment.tasks", level="INFO") as logs:
+            stop_environments_with_expired_access.now(self.user.id)
+
+        mock_remove.assert_not_called()
+        self.assertEqual(mail.outbox, [])
+        output = "\n".join(logs.output)
+        self.assertIn('"workbench": "wb-collaborative"', output)
+        self.assertIn('"action": "remove_collaborator"', output)
 
     @DRY_RUN
     @patch("environment.services.api.delete_workbench")

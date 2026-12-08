@@ -63,11 +63,18 @@ def send_bucket_sharing_confirmation(site_domain: str, invite: BucketSharingInvi
     )
 
 
-def send_environment_access_expired(user: User, projects: Iterable[PublishedProject]):
+def send_environment_access_expired(
+    user: User,
+    projects: Iterable[PublishedProject],
+    removed_collaboration_projects: Iterable[PublishedProject] = (),
+):
+    """Tell the user which of their workbenches were stopped, and which shared
+    workbenches they were removed from, because their data access expired."""
     subject = f"{settings.SITE_NAME} Environment Access Expired"
     email_context = {
         "signature": settings.EMAIL_SIGNATURE,
         "projects": projects,
+        "removed_collaboration_projects": removed_collaboration_projects,
     }
     body = loader.render_to_string(
         "environment/email/environment_access_expired.html", email_context
