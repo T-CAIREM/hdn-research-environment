@@ -263,54 +263,6 @@ def is_owned_billing_account_share(
     )
 
 
-def get_owned_workbench(
-    user: User, workspace_project_id: str, service_account_name: str
-) -> Optional[ResearchEnvironment]:
-    """The user's own workbench with this service account, or None.
-
-    Ownership is read from the user's workspace list as the API reports it
-    (a workspace the user owns, holding a workbench with this service account),
-    never from a name the caller supplies.
-    """
-    if not workspace_project_id or not service_account_name:
-        return None
-    try:
-        workspaces = get_workspaces_list(user)
-    except GetAvailableEnvironmentsFailed:
-        # Fail closed: without the list, ownership cannot be shown.
-        logger.exception("Workbench ownership check could not list workspaces")
-        return None
-    for workspace in workspaces:
-        if (
-            getattr(workspace, "gcp_project_id", None) != workspace_project_id
-            or getattr(workspace, "is_owner", False) is not True
-        ):
-            continue
-        for workbench in getattr(workspace, "workbenches", None) or []:
-            if (
-                isinstance(workbench, ResearchEnvironment)
-                and workbench.service_account_name == service_account_name
-            ):
-                return workbench
-    return None
-
-
-def is_workspace_owner(user: User, workspace_project_id: str) -> bool:
-    """Whether the user owns the workspace, per the API's workspace list."""
-    if not workspace_project_id:
-        return False
-    try:
-        workspaces = get_workspaces_list(user)
-    except GetAvailableEnvironmentsFailed:
-        logger.exception("Workspace ownership check could not list workspaces")
-        return False
-    return any(
-        getattr(workspace, "gcp_project_id", None) == workspace_project_id
-        and getattr(workspace, "is_owner", False) is True
-        for workspace in workspaces
-    )
-
-
 def is_workbench_notification(
     workspace_project_id: str, service_account_name: str, notification_id
 ) -> bool:

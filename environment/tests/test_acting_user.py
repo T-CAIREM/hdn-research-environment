@@ -23,7 +23,6 @@ from environment.entities import (
     ResearchWorkspace,
     SharedBucket,
     SharedWorkspace,
-    SimplifiedResearchWorkspace,
     WorkspaceStatus,
 )
 from environment.models import (
@@ -33,16 +32,11 @@ from environment.models import (
 )
 from environment.services import (
     check_collaborators_project_access,
-    get_owned_workbench,
     has_shared_bucket_access,
     is_owned_billing_account_share,
     is_owned_bucket_share,
-    is_workspace_owner,
 )
-from environment.exceptions import (
-    GetAvailableEnvironmentsFailed,
-    PublishedProjectAccessFailed,
-)
+from environment.exceptions import PublishedProjectAccessFailed
 from project.models import AccessPolicy
 
 User = get_user_model()
@@ -205,22 +199,25 @@ class ClientSuppliedUserIdTestCase(TestCase):
         self.assertEqual(response.status_code, 403)
         mock_delete.assert_not_called()
 
+    @patch("environment.services.get_workspaces_list")
     @patch("environment.services.delete_environment")
-    def test_json_body_acts_as_session_user(self, mock_delete):
+    def test_json_body_acts_as_session_user(self, mock_delete, mock_workspaces):
+        mock_workspaces.return_value = [make_workspace([make_workbench()])]
         response = self.client.delete(
             reverse("react_views.delete_research_environment"),
             data=json.dumps(
                 {
                     "user_id": self.user.id,
-                    "gcp_project_id": "p",
+                    "gcp_project_id": OWNER_WORKSPACE,
                     "environment_type": "jupyter",
-                    "instance_id": "i",
+                    "instance_id": "workbench-1",
                 }
             ),
             content_type="application/json",
         )
         self.assertEqual(response.status_code, 202)
         self.assertEqual(mock_delete.call_args.kwargs["user"], self.user)
+        mock_workspaces.assert_called_once_with(self.user)
 
     @patch("environment.services.get_running_workflows")
     def test_string_id_of_own_user_is_accepted(self, mock_workflows):
@@ -486,7 +483,7 @@ class WorkbenchOwnershipTestCase(TestCase):
 
     @patch("environment.services.add_workbench_collaborator")
     @patch("environment.services.get_workspaces_list")
-    def test_html_owner_name_in_url_no_longer_grants_access(
+    def test_html_owner_name_in_url_does_not_grant_access(
         self, mock_workspaces, mock_add
     ):
         # "other" puts their own username in the URL; their workspace list
@@ -590,7 +587,7 @@ class WorkbenchOwnershipTestCase(TestCase):
             ),
             content_type="application/json",
         )
-        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.status_code, 404)
         mock_add.assert_not_called()
 
     @patch("environment.services.add_workbench_collaborator")
@@ -636,13 +633,13 @@ class WorkbenchOwnershipTestCase(TestCase):
             ),
             content_type="application/json",
         )
-        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.status_code, 404)
         response = self.client.post(
             reverse("react_views.clear_all_notifications", kwargs=kwargs),
             data=json.dumps({"workbench_owner_username": "other"}),
             content_type="application/json",
         )
-        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.status_code, 404)
         response = self.client.get(
             reverse(
                 "react_views.get_collaborative_environment",
@@ -650,7 +647,7 @@ class WorkbenchOwnershipTestCase(TestCase):
             ),
             {"workbench_owner_username": "other"},
         )
-        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.status_code, 404)
         mock_remove.assert_not_called()
         mock_clear.assert_not_called()
 
@@ -673,7 +670,7 @@ class WorkbenchOwnershipTestCase(TestCase):
         response = self.client.post(
             url, data=json.dumps(body), content_type="application/json"
         )
-        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.status_code, 404)
         mock_mark.assert_not_called()
 
         body["notification_id"] = 7
@@ -692,6 +689,11 @@ class WorkspaceBillingOwnershipTestCase(TestCase):
     def setUp(self):
         self.other = create_user_with_cloud_identity("other", "other@example.com")
         self.client.force_login(self.other)
+        patcher = patch(
+            "environment.services.get_shared_workspaces_list", return_value=[]
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     @patch("environment.services.update_workspace_billing_account")
     @patch("environment.services.get_billing_accounts_list")
@@ -766,6 +768,15 @@ class JsonWorkbenchCreationEntitlementTestCase(TestCase):
             "react_views.create_research_environment",
             kwargs={"workspace_project_id": OWNER_WORKSPACE},
         )
+        for patcher in (
+            patch(
+                "environment.services.get_workspaces_list",
+                return_value=[make_workspace()],
+            ),
+            patch("environment.services.get_shared_workspaces_list", return_value=[]),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def post(self, project_id, **extra):
         return self.client.post(
@@ -791,15 +802,7 @@ class JsonWorkbenchCreationEntitlementTestCase(TestCase):
         return form
 
     @patch("environment.services.create_research_environment")
-    @patch("environment.services.get_simplified_workspace")
-    def test_dataset_the_user_cannot_access_is_refused(
-        self, mock_workspace, mock_create
-    ):
-        mock_workspace.return_value = SimplifiedResearchWorkspace(
-            gcp_project_id=OWNER_WORKSPACE,
-            status=WorkspaceStatus.CREATED,
-            owner="owner",
-        )
+    def test_dataset_the_user_cannot_access_is_refused(self, mock_create):
         for project_id in (
             self.restricted.id,
             f"published:{self.restricted.id}",
@@ -811,17 +814,8 @@ class JsonWorkbenchCreationEntitlementTestCase(TestCase):
         mock_create.assert_not_called()
 
     @patch("environment.react_views.CreateResearchEnvironmentForm")
-    @patch("environment.services.get_workspaces_list", return_value=[])
     @patch("environment.services.create_research_environment")
-    @patch("environment.services.get_simplified_workspace")
-    def test_accessible_dataset_is_created(
-        self, mock_workspace, mock_create, _workspaces, mock_form
-    ):
-        mock_workspace.return_value = SimplifiedResearchWorkspace(
-            gcp_project_id=OWNER_WORKSPACE,
-            status=WorkspaceStatus.CREATED,
-            owner="owner",
-        )
+    def test_accessible_dataset_is_created(self, mock_create, mock_form):
         mock_form.return_value = self.form_mock()
         response = self.post(f"published:{self.open.id}")
         self.assertEqual(response.status_code, 202)
@@ -829,19 +823,12 @@ class JsonWorkbenchCreationEntitlementTestCase(TestCase):
         self.assertEqual(mock_create.call_args.kwargs["user"], self.user)
 
     @patch("environment.react_views.CreateResearchEnvironmentForm")
-    @patch("environment.services.get_workspaces_list", return_value=[])
     @patch("environment.services.create_research_environment")
-    @patch("environment.services.get_simplified_workspace")
     def test_collaborator_without_access_is_refused_at_creation(
-        self, mock_workspace, mock_create, _workspaces, mock_form
+        self, mock_create, mock_form
     ):
         restricted_only = make_project("restricted-two", AccessPolicy.RESTRICTED)
         create_user_with_cloud_identity("collab", "collab@example.com")
-        mock_workspace.return_value = SimplifiedResearchWorkspace(
-            gcp_project_id=OWNER_WORKSPACE,
-            status=WorkspaceStatus.CREATED,
-            owner="owner",
-        )
         mock_form.return_value = self.form_mock(users_list=["collab@example.com"])
         # The creator is entitled to the dataset (patched); the named
         # collaborator has a portal account but no DUA for it.
@@ -862,35 +849,6 @@ class OwnershipHelpersTestCase(TestCase):
     def setUp(self):
         self.owner = create_user_with_cloud_identity("owner", "owner@example.com")
         self.other = create_user_with_cloud_identity("other", "other@example.com")
-
-    @patch("environment.services.get_workspaces_list")
-    def test_get_owned_workbench(self, mock_workspaces):
-        workbench = make_workbench()
-        mock_workspaces.return_value = [make_workspace([workbench])]
-        self.assertIs(
-            get_owned_workbench(self.owner, OWNER_WORKSPACE, OWNER_SA), workbench
-        )
-        self.assertIsNone(get_owned_workbench(self.owner, OWNER_WORKSPACE, "other-sa"))
-        self.assertIsNone(get_owned_workbench(self.owner, "other-ws", OWNER_SA))
-        self.assertIsNone(get_owned_workbench(self.owner, OWNER_WORKSPACE, ""))
-        mock_workspaces.return_value = [make_workspace([workbench], is_owner=False)]
-        self.assertIsNone(get_owned_workbench(self.owner, OWNER_WORKSPACE, OWNER_SA))
-
-    @patch("environment.services.get_workspaces_list")
-    def test_ownership_fails_closed_when_the_list_cannot_load(self, mock_workspaces):
-        mock_workspaces.side_effect = GetAvailableEnvironmentsFailed("down")
-        self.assertIsNone(get_owned_workbench(self.owner, OWNER_WORKSPACE, OWNER_SA))
-        self.assertFalse(is_workspace_owner(self.owner, OWNER_WORKSPACE))
-
-    @patch("environment.services.get_workspaces_list")
-    def test_is_workspace_owner(self, mock_workspaces):
-        mock_workspaces.return_value = [
-            make_workspace(gcp_project_id="mine"),
-            make_workspace(gcp_project_id="theirs", is_owner=False),
-        ]
-        self.assertTrue(is_workspace_owner(self.owner, "mine"))
-        self.assertFalse(is_workspace_owner(self.owner, "theirs"))
-        self.assertFalse(is_workspace_owner(self.owner, "absent"))
 
     def test_has_shared_bucket_access(self):
         workspaces = make_shared_workspaces(is_owner=False, is_admin=False)
