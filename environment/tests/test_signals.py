@@ -496,6 +496,38 @@ class EventApprovalBillingShareTestCase(TestCase):
 
         self.assertEqual(self._share_tasks().get().params()[0][0], invite.id)
 
+    def test_an_invite_revoked_before_the_identity_exists_is_not_shared(self):
+        user = self._participant(with_cloud_identity=False)
+        _application, callbacks = self._approve(user)
+        for callback in callbacks:
+            callback()
+        invite = self._invites(user).get()
+        invite.is_revoked = True
+        invite.save()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            CloudIdentity.objects.create(
+                user=user, gcp_user_id=user.username, email="participant@example.com"
+            )
+
+        self.assertFalse(self._share_tasks().exists())
+
+    @patch("environment.services.api.share_billing_account")
+    def test_the_share_task_skips_an_invite_revoked_after_queueing(self, mock_share):
+        user = self._participant()
+        _application, callbacks = self._approve(user)
+        for callback in callbacks:
+            callback()
+        invite = self._invites(user).get()
+        BillingAccountSharingInvite.objects.filter(pk=invite.pk).update(is_revoked=True)
+
+        with self.assertLogs("environment.tasks", level="INFO"):
+            self._run_share_task()
+
+        mock_share.assert_not_called()
+        invite.refresh_from_db()
+        self.assertFalse(invite.is_consumed)
+
     def test_a_host_without_a_cloud_identity_is_logged_not_raised(self):
         self.host.cloud_identity.delete()
         self.host = User.objects.get(pk=self.host.pk)

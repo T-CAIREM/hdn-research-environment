@@ -49,7 +49,7 @@ def consume_billing_account_sharing_invites(sender, created, instance, **kwargs)
         outstanding_invites = (
             cloud_identity.user.user_billingaccountsharinginvite_set.select_related(
                 "owner__cloud_identity"
-            ).filter(is_consumed=False)
+            ).filter(is_consumed=False, is_revoked=False)
         )
     else:  # BillingAccountSharingInvite
         if (
