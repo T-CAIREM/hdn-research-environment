@@ -168,11 +168,17 @@
       })
       .fail(xhr => {
         const data = xhr.responseJSON || {};
+        // "preparing": the file is still being made ready; not a refusal.
+        const preparing = data.preparing === true;
         let text = data.message || "Download is not available right now. Please try again later.";
-        if (data.export_id) {
+        if (data.export_id && !preparing) {
           text += " (Reference: " + data.export_id + ")";
         }
-        $message.text(text).show();
+        $message
+          .toggleClass("alert-danger", !preparing)
+          .toggleClass("alert-info", preparing)
+          .text(text)
+          .show();
       })
       .always(() => {
         $button.prop("disabled", false);

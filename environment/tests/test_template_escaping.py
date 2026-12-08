@@ -121,9 +121,9 @@ class FileManagerFolderNamesTestCase(SimpleTestCase):
                 handlers = event_handlers(rendered)
                 self.assertTrue(handlers, name)
                 for handler in handlers:
-                    self.assertNotIn("alert", handler, (name, handler))
+                    self.assertNotIn("alert(", handler, (name, handler))
                 for script in inline_scripts(rendered):
-                    self.assertNotIn("alert", script, name)
+                    self.assertNotIn("alert(", script, name)
                 self.assertNotIn("<script>alert", rendered)
 
     def test_folder_names_reach_the_script_unchanged_as_data(self):
@@ -175,7 +175,7 @@ class ActionButtonValuesTestCase(SimpleTestCase):
                 "{% environment_action_button environment=environment button_type='destroy' %}"
             ).render(Context({"environment": make_workbench(gcp_identifier=name)}))
             for handler in event_handlers(rendered):
-                self.assertNotIn("alert", handler, name)
+                self.assertNotIn("alert(", handler, name)
             (request,) = attribute_values(rendered, "data-request")
             self.assertEqual(json.loads(request)["instance_name"], name)
 
@@ -186,7 +186,7 @@ class ActionButtonValuesTestCase(SimpleTestCase):
                 "{% delete_group_modal_button cloud_group_name=name %}"
             ).render(Context({"name": name}))
             for handler in event_handlers(rendered):
-                self.assertNotIn("alert", handler, name)
+                self.assertNotIn("alert(", handler, name)
             self.assertEqual(attribute_values(rendered, "data-group-name"), [name])
 
     def test_certificate_date_from_the_api_is_escaped(self):

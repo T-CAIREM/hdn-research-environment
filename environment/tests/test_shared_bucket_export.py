@@ -317,6 +317,7 @@ class RequestSharedBucketExportTestCase(TestCase):
         self.assertEqual(result.status, 503)
         self.assertIn("not available right now", result.message)
         self.assertIsNone(result.retry_after_seconds)
+        self.assertNotIn("preparing", export_result_payload(result)[0])
 
     @patch("environment.api.export_shared_bucket_file")
     def test_file_still_being_prepared(self, mock_export):
@@ -329,17 +330,22 @@ class RequestSharedBucketExportTestCase(TestCase):
                 "retry_after_seconds": 30,
             },
         )
-        result = request_shared_bucket_export(BUCKET, "model.pt", self.user)
+        with self.assertLogs("environment.services", level="INFO") as logs:
+            result = request_shared_bucket_export(BUCKET, "model.pt", self.user)
         self.assertEqual(result.code, "export_unavailable")
         self.assertEqual(
             result.message,
-            "The file is being prepared for download. Select Download again in "
-            "about 30 seconds.",
+            "The file is being prepared for download. Try again in a moment "
+            "(about 30 seconds).",
         )
         payload, status = export_result_payload(result)
         self.assertEqual(status, 503)
         self.assertEqual(payload["retry_after_seconds"], 30)
         self.assertEqual(payload["export_id"], "e")
+        self.assertIs(payload["preparing"], True)
+        # Logged as a wait, not as a refusal.
+        self.assertTrue(all("INFO" in line for line in logs.output))
+        self.assertNotIn("refused", "\n".join(logs.output))
 
     @patch(
         "environment.api.export_shared_bucket_file",
@@ -352,6 +358,7 @@ class RequestSharedBucketExportTestCase(TestCase):
         self.assertEqual(result.retry_after_seconds, 60)
         self.assertIn("being prepared", result.message)
         self.assertIn("about a minute", result.message)
+        self.assertIs(export_result_payload(result)[0]["preparing"], True)
 
 
 @skipIf(
@@ -388,6 +395,24 @@ class ExportViewsTestCase(TestCase):
             user=self.user,
             generation=17,
         )
+
+    @patch("environment.api.export_shared_bucket_file")
+    def test_html_busy_answer_is_marked_as_preparing(self, mock_export):
+        mock_export.return_value = api_response(
+            503,
+            {
+                "error": "export_unavailable",
+                "message": "x",
+                "export_id": "e",
+                "retry_after_seconds": 30,
+            },
+        )
+        response = self.client.post(
+            self.html_url, {"full_path": "model.pt", "generation": "5"}
+        )
+        self.assertEqual(response.status_code, 503)
+        self.assertIs(response.json()["preparing"], True)
+        self.assertIn("Try again in a moment", response.json()["message"])
 
     @patch("environment.services.request_shared_bucket_export")
     def test_html_refusal_returns_code_and_message(self, mock_export):
