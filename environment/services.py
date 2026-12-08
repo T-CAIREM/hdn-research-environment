@@ -2115,6 +2115,25 @@ EXPORT_REFUSAL_CODES = (
     "export_unavailable",
 )
 
+# Refusals about the file itself (its type, content or size, or the file or
+# bucket no longer being there for the user). Any other refusal is a limit, a
+# check that could not run, or the service being unavailable.
+EXPORT_FILE_REFUSAL_CODES = (
+    "format_not_allowed",
+    "signature_mismatch",
+    "content_refused",
+    "too_large",
+    "not_found",
+    "not_authorized",
+    "not_a_shared_bucket",
+)
+# Not accepted because of a limit; the same request can work later.
+EXPORT_LIMIT_CODES = (
+    "too_many_pending",
+    "quota_exceeded",
+    "validation_failures_exceeded",
+)
+
 # Named in refusal messages only when the API cannot report its own settings.
 # The API's configuration is what decides; these mirror its defaults.
 DEFAULT_EXPORT_EXTENSIONS = (
@@ -2676,6 +2695,9 @@ def export_result_payload(result) -> Tuple[dict, int]:
         payload["retry_after_seconds"] = result.retry_after_seconds
     if is_export_retryable(result.code, result.retry_after_seconds):
         payload["retry"] = True
+    if result.code in EXPORT_LIMIT_CODES:
+        # A limit, not a refused file: shown as a notice.
+        payload["notice"] = True
     if result.reason:
         payload["reason"] = result.reason
     if result.guidance:

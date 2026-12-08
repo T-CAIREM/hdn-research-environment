@@ -29,6 +29,7 @@ from environment.entities import ExportLink, ExportRequest
 from environment.models import ExportRequestNotice
 from environment.services import (
     CHECKING_MESSAGE,
+    EXPORT_LIMIT_CODES,
     EXPORT_REFUSAL_CODES,
     date_format,
     deny_reason_message,
@@ -48,7 +49,7 @@ logger = logging.getLogger(__name__)
 # What each state of a request means, for the user and for staff.
 STATE_LABELS = {
     "checking": "Being checked",
-    "refused": "Refused by the checks",
+    "refused": "Refused or not accepted",
     "allowed": "Link issued",
     "reissued": "Link issued again",
     "pending_release": "Waiting for release by staff",
@@ -56,6 +57,29 @@ STATE_LABELS = {
     "denied": "Not released",
     "expired": "Expired",
 }
+
+# What a refused request's `error` means: a refused file, a limit, a check
+# that could not run, or the service being unavailable.
+REFUSED_LABELS = {
+    "format_not_allowed": "Refused by the checks",
+    "signature_mismatch": "Refused by the checks",
+    "content_refused": "Refused by the checks",
+    "too_large": "Refused: file too large",
+    "not_found": "File changed or removed",
+    "not_authorized": "No access to the bucket",
+    "not_a_shared_bucket": "No access to the bucket",
+    "too_many_pending": "Not accepted: you already have the most requests waiting",
+    "quota_exceeded": "Not accepted: download limit reached",
+    "validation_failures_exceeded": (
+        "Not accepted: too many files could not be checked recently"
+    ),
+    "not_checkable": "Could not be checked",
+    "check_did_not_finish": "Could not be checked",
+    "export_busy": "Not available right now",
+    "export_unavailable": "Not available right now",
+    "copy_not_completed": "Copy for review did not finish",
+}
+REFUSED_OTHER_LABEL = "Not completed"
 
 # The states staff can list (the API accepts any).
 REVIEW_STATES = (
@@ -368,7 +392,7 @@ def status_message(record: ExportRequest) -> str:
         return export_reason_message(record.reason) or (
             export_refusal_message(record.error)
             if record.error in EXPORT_REFUSAL_CODES
-            else "The file was refused by the checks."
+            else "The request was not completed."
         )
     if state in ("allowed", "reissued"):
         return "A download link was issued for this file."
@@ -379,12 +403,24 @@ def _day(value) -> str:
     return date_format(localtime(value), "j F Y")
 
 
+def state_label(record: ExportRequest) -> str:
+    """The request's state in words; a refusal is named by its cause."""
+    if record.state == "refused":
+        return REFUSED_LABELS.get(record.error, REFUSED_OTHER_LABEL)
+    return STATE_LABELS.get(record.state, record.state or "Unknown")
+
+
+def is_limit_refusal(record: ExportRequest) -> bool:
+    """Not accepted because of a limit (asking again later can work)."""
+    return record.state == "refused" and record.error in EXPORT_LIMIT_CODES
+
+
 def status_payload(record: ExportRequest) -> dict:
     """The JSON a page polls while a request is being checked and copied."""
     payload = {
         "export_id": record.export_id,
         "state": record.state,
-        "state_label": STATE_LABELS.get(record.state, record.state or "Unknown"),
+        "state_label": state_label(record),
         "message": status_message(record),
         "done": record.state != "checking",
     }
@@ -462,7 +498,7 @@ def describe(record: ExportRequest) -> dict:
     """What to show for a record: labels and plain-word reasons."""
     return {
         "record": record,
-        "state_label": STATE_LABELS.get(record.state, record.state or "Unknown"),
+        "state_label": state_label(record),
         "size_text": format_byte_size(record.size),
         "message": status_message(record),
         "deny_text": (

@@ -191,14 +191,16 @@
         const data = xhr.responseJSON || {};
         // "retry": exports are busy or the file is still being prepared; this
         // is a notice to try again, not a refusal.
+        // "notice": not accepted because of a limit; not a refused file.
         const retry = data.retry === true;
+        const notice = retry || data.notice === true;
         let text = data.message || "Download is not available right now. Please try again later.";
-        if (data.export_id && !retry) {
+        if (data.export_id && !notice) {
           text += " (Reference: " + data.export_id + ")";
         }
         $message
-          .toggleClass("alert-danger", !retry)
-          .toggleClass("alert-info", retry)
+          .toggleClass("alert-danger", !notice)
+          .toggleClass("alert-info", notice)
           .text(text)
           .show();
         if (data.guidance === "r_training_data") {

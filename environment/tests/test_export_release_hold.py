@@ -1390,3 +1390,164 @@ class RequesterOutcomesTestCase(TestCase):
             "message", flat=True
         )
         self.assertIn("The check of this file did not finish.", message)
+
+
+@skipIf(
+    not settings.ENABLE_CLOUD_RESEARCH_ENVIRONMENTS,
+    "Research environments are disabled",
+)
+class RefusalCausesTestCase(TestCase):
+    """A refusal is named by its cause: a refused file, a limit, a check that
+    could not run, or the service being unavailable."""
+
+    def setUp(self):
+        self.user = create_user("member")
+        self.client.force_login(self.user)
+        cache.clear()
+
+    def refused(self, error, number, **extra):
+        return record(
+            "refused",
+            error=error,
+            export_id=f"{number:08d}-0000-4000-8000-000000000000",
+            **extra,
+        )
+
+    def test_labels_follow_the_error(self):
+        cases = {
+            "content_refused": "Refused by the checks",
+            "format_not_allowed": "Refused by the checks",
+            "signature_mismatch": "Refused by the checks",
+            "too_large": "Refused: file too large",
+            "not_found": "File changed or removed",
+            "not_authorized": "No access to the bucket",
+            "too_many_pending": "Not accepted: you already have the most requests waiting",
+            "quota_exceeded": "Not accepted: download limit reached",
+            "not_checkable": "Could not be checked",
+            "check_did_not_finish": "Could not be checked",
+            "export_unavailable": "Not available right now",
+            "copy_not_completed": "Copy for review did not finish",
+            "something_new": "Not completed",
+        }
+        for error, label in cases.items():
+            described = export_requests.describe(
+                export_requests._record(self.refused(error, 1))
+            )
+            self.assertEqual(described["state_label"], label, error)
+        message = export_requests.status_message(
+            export_requests._record(self.refused("something_new", 1))
+        )
+        self.assertEqual(message, "The request was not completed.")
+
+    def test_limit_refusals_are_counted_not_listed(self):
+        records = [self.refused("too_many_pending", n) for n in range(1, 36)] + [
+            self.refused("content_refused", 40, reason="data_not_model"),
+            record("pending_release"),
+        ]
+        with patch(
+            "environment.api.list_export_requests",
+            return_value=api_answer(200, {"exports": records}),
+        ):
+            content = self.client.get(
+                reverse("shared_bucket_export_requests")
+            ).content.decode()
+            everything = self.client.get(
+                reverse("shared_bucket_export_requests"), {"show": "all"}
+            ).content.decode()
+        self.assertIn(
+            "35 requests that were not accepted because of a limit (for example, "
+            "too many requests already waiting) are not listed.",
+            content,
+        )
+        self.assertIn("?show=all", content)
+        self.assertNotIn(
+            "Not accepted: you already have the most requests waiting", content
+        )
+        self.assertEqual(content.count("Refused by the checks"), 1)
+        self.assertIn("Waiting for release by staff", content)
+        self.assertEqual(
+            everything.count(
+                "Not accepted: you already have the most requests waiting"
+            ),
+            35,
+        )
+        self.assertIn("Hide them", everything)
+
+    def test_only_limit_refusals(self):
+        with patch(
+            "environment.api.list_export_requests",
+            return_value=api_answer(
+                200, {"exports": [self.refused("too_many_pending", 1)]}
+            ),
+        ):
+            content = self.client.get(
+                reverse("shared_bucket_export_requests")
+            ).content.decode()
+        self.assertIn("1 request that was not accepted because of a limit", content)
+        self.assertIn("You have no other download requests.", content)
+
+    def test_a_limit_is_a_notice_in_the_file_manager(self):
+        for code, notice in (
+            ("too_many_pending", True),
+            ("quota_exceeded", True),
+            ("content_refused", None),
+        ):
+            with patch(
+                "environment.api.export_shared_bucket_file",
+                return_value=api_answer(
+                    429 if notice else 422,
+                    {"error": code, "message": "x", "export_id": EXPORT_ID},
+                ),
+            ):
+                response = self.client.post(
+                    reverse("export_shared_bucket_file", args=["bucket"]),
+                    {"full_path": "model.pt", "generation": "3"},
+                )
+            self.assertEqual(response.json().get("notice"), notice, code)
+
+    def test_staff_see_the_cause(self):
+        staff = create_user("reviewer")
+        staff.user_permissions.add(
+            Permission.objects.get(
+                content_type__app_label="environment",
+                codename="review_model_exports",
+            )
+        )
+        self.client.force_login(staff)
+        records = [
+            dict(
+                self.refused("too_many_pending", 1),
+                user_email="member@cloud.example.com",
+            ),
+            dict(
+                self.refused("content_refused", 2),
+                user_email="member@cloud.example.com",
+            ),
+        ]
+        with patch(
+            "environment.api.list_export_reviews",
+            return_value=api_answer(
+                200, {"exports": records, "total": 2, "next_cursor": None}
+            ),
+        ):
+            content = self.client.get(
+                reverse("export_review_queue"), {"state": "refused"}
+            ).content.decode()
+        self.assertIn(
+            "Not accepted: you already have the most requests waiting", content
+        )
+        self.assertEqual(content.count("Refused by the checks"), 1)
+        self.assertIn("Refused or not accepted", content)
+        with patch(
+            "environment.api.get_export_review",
+            return_value=api_answer(200, records[0]),
+        ):
+            content = self.client.get(
+                reverse(
+                    "export_review_detail",
+                    kwargs={"export_id": records[0]["export_id"]},
+                )
+            ).content.decode()
+        self.assertIn(
+            "Not accepted: you already have the most requests waiting", content
+        )

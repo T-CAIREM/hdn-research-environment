@@ -35,7 +35,9 @@ REVIEW_PERMISSION = "environment.review_model_exports"
 @login_required
 @cloud_identity_required
 def export_requests_list(request):
-    """The signed-in user's download requests."""
+    """The signed-in user's download requests. Requests not accepted because
+    of a limit (each repeat makes one) are counted, and listed only on
+    request, so they do not bury the others."""
     error = None
     try:
         records = export_requests.list_requests(request.user)
@@ -43,12 +45,20 @@ def export_requests_list(request):
         records, error = [], str(failure)
     else:
         export_requests.notify_decisions(request.user, records)
+    show_all = request.GET.get("show") == "all"
+    limited = [record for record in records if export_requests.is_limit_refusal(record)]
+    if not show_all:
+        records = [
+            record for record in records if not export_requests.is_limit_refusal(record)
+        ]
     return render(
         request,
         "environment/export_requests.html",
         {
             "requests": [export_requests.describe(record) for record in records],
             "error": error,
+            "show_all": show_all,
+            "limited_count": len(limited),
         },
     )
 

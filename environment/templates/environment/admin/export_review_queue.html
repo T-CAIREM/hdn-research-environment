@@ -33,6 +33,7 @@
             <th>Requester</th>
             <th>Workspace</th>
             <th>File</th>
+            <th>State</th>
             <th>Size</th>
             <th>Format</th>
             <th>Checks</th>
@@ -53,6 +54,7 @@
             <td>{{ item.record.user_email }}</td>
             <td>{{ item.record.workspace_project_number|default:"" }}</td>
             <td>{{ item.record.bucket_name }}/{{ item.record.object_name }}</td>
+            <td>{{ item.state_label }}</td>
             <td>{{ item.size_text }}</td>
             <td>{{ item.record.format|default:"" }}</td>
             <td>

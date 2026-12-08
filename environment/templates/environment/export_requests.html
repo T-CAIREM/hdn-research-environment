@@ -23,10 +23,21 @@
     copied for review and wait for a staff member to release it; you are told in your portal notifications when it is
     released or not released. This page updates itself while a file is being checked and copied.
   </p>
+  {% if not error and limited_count %}
+    <p class="text-muted" id="export-requests-limited">
+      {% if show_all %}
+        Listing {{ limited_count }} request{{ limited_count|pluralize }} that {{ limited_count|pluralize:"was,were" }} not accepted because of a limit.
+        <a href="{% url 'shared_bucket_export_requests' %}">Hide them</a>
+      {% else %}
+        {{ limited_count }} request{{ limited_count|pluralize }} that {{ limited_count|pluralize:"was,were" }} not accepted because of a limit (for example, too many requests already waiting) {{ limited_count|pluralize:"is,are" }} not listed.
+        <a href="{% url 'shared_bucket_export_requests' %}?show=all">Show them</a>
+      {% endif %}
+    </p>
+  {% endif %}
   {% if error %}
     <div class="alert alert-danger" role="alert">{{ error }}</div>
   {% elif not requests %}
-    <p class="text-muted" id="no-export-requests">You have no download requests.</p>
+    <p class="text-muted" id="no-export-requests">You have no {% if limited_count and not show_all %}other {% endif %}download requests.</p>
   {% else %}
     <table class="table table-sm" id="export-requests">
       <thead>
