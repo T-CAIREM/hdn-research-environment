@@ -2,6 +2,8 @@
 
 import json
 from unittest import skipIf
+
+import requests
 from unittest.mock import Mock, patch
 
 from django.conf import settings
@@ -313,6 +315,43 @@ class RequestSharedBucketExportTestCase(TestCase):
         result = request_shared_bucket_export(BUCKET, "model.pt", self.user)
         self.assertEqual(result.code, "export_unavailable")
         self.assertEqual(result.status, 503)
+        self.assertIn("not available right now", result.message)
+        self.assertIsNone(result.retry_after_seconds)
+
+    @patch("environment.api.export_shared_bucket_file")
+    def test_file_still_being_prepared(self, mock_export):
+        mock_export.return_value = api_response(
+            503,
+            {
+                "error": "export_unavailable",
+                "message": "x",
+                "export_id": "e",
+                "retry_after_seconds": 30,
+            },
+        )
+        result = request_shared_bucket_export(BUCKET, "model.pt", self.user)
+        self.assertEqual(result.code, "export_unavailable")
+        self.assertEqual(
+            result.message,
+            "The file is being prepared for download. Select Download again in "
+            "about 30 seconds.",
+        )
+        payload, status = export_result_payload(result)
+        self.assertEqual(status, 503)
+        self.assertEqual(payload["retry_after_seconds"], 30)
+        self.assertEqual(payload["export_id"], "e")
+
+    @patch(
+        "environment.api.export_shared_bucket_file",
+        side_effect=requests.exceptions.ReadTimeout(),
+    )
+    def test_timeout_asks_to_try_again(self, _mock_export):
+        result = request_shared_bucket_export(BUCKET, "model.pt", self.user)
+        self.assertEqual(result.code, "export_unavailable")
+        self.assertEqual(result.status, 503)
+        self.assertEqual(result.retry_after_seconds, 60)
+        self.assertIn("being prepared", result.message)
+        self.assertIn("about a minute", result.message)
 
 
 @skipIf(

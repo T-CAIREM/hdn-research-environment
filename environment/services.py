@@ -4,6 +4,7 @@ import uuid
 from collections import defaultdict
 from typing import Any, Dict, Iterable, Optional, Tuple
 
+import requests
 from django.apps import apps
 from django.contrib.sites.shortcuts import get_current_site
 from django.core.cache import cache
@@ -1976,6 +1977,19 @@ def export_help_context() -> dict:
     }
 
 
+# Seconds after which a request that timed out on the portal side is worth
+# repeating: the API keeps preparing the file, and a repeat request for the
+# same file version is answered from that copy.
+EXPORT_TIMEOUT_RETRY_SECONDS = 60
+
+
+def _wait_text(seconds: int) -> str:
+    if seconds < 60:
+        return f"about {seconds} seconds"
+    minutes = -(-seconds // 60)
+    return "about a minute" if minutes == 1 else f"about {minutes} minutes"
+
+
 def export_refusal_message(
     code: str,
     export_settings: Optional[ExportSettings] = None,
@@ -2016,6 +2030,16 @@ def export_refusal_message(
         return (
             f"You have reached the download limit for now.{wait or ' Try again later.'}"
         )
+    if (
+        code == "export_unavailable"
+        and isinstance(retry_after_seconds, int)
+        and retry_after_seconds > 0
+    ):
+        # The API is still preparing this file; asking again is safe.
+        return (
+            "The file is being prepared for download. Select Download again in "
+            f"{_wait_text(retry_after_seconds)}."
+        )
     return (
         "Download is not available right now. Please try again later or contact "
         f"{get_support_email()}."
@@ -2040,6 +2064,21 @@ def request_shared_bucket_export(
             full_path=full_path,
             user_email=user.cloud_identity.email,
             generation=generation,
+        )
+    except requests.exceptions.Timeout:
+        # The API carries on preparing the file; a repeat request is answered
+        # from the same copy.
+        logger.warning(
+            "Shared bucket download request timed out: bucket=%s", bucket_name
+        )
+        return ExportRefusal(
+            code="export_unavailable",
+            message=export_refusal_message(
+                "export_unavailable",
+                retry_after_seconds=EXPORT_TIMEOUT_RETRY_SECONDS,
+            ),
+            retry_after_seconds=EXPORT_TIMEOUT_RETRY_SECONDS,
+            status=503,
         )
     except Exception:
         logger.exception(
