@@ -323,6 +323,28 @@ def generate_signed_url(
 
 
 @api_request
+def export_shared_bucket_file(
+    bucket_name: str,
+    full_path: str,
+    user_email: str,
+    generation: Optional[int] = None,
+) -> Request:
+    json = {
+        "bucket_name": bucket_name,
+        "full_path": full_path,
+        "user_email": user_email,
+    }
+    if generation is not None:
+        json["generation"] = generation
+    return Request("POST", url="/sharing/bucket/export", json=json)
+
+
+@api_request
+def get_export_settings() -> Request:
+    return Request("GET", url="/sharing/export/settings")
+
+
+@api_request
 def get_shared_bucket_content(
     bucket_name: str, subdir: str, user_email: str
 ) -> Request:

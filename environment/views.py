@@ -618,6 +618,8 @@ def manage_shared_bucket(request, shared_workspace_name, shared_bucket_name):
         "pending_shares": pending_shares,
         "consumed_shares": consumed_shares,
         "bucket_content": bucket_content,
+        "can_write": True,
+        **services.export_help_context(),
     }
 
     return render(request, "environment/manage_shared_bucket.html", context)
@@ -635,8 +637,15 @@ def manage_shared_bucket_files(request, shared_workspace_name, shared_bucket_nam
             shared_workspace_name=shared_workspace_name,
             shared_bucket_name=shared_bucket_name,
         )
-    if not services.is_shared_bucket_admin(shared_workspaces_list, shared_bucket_name):
+    # Every sharee may list and download; only read-write sharees may change
+    # the bucket's contents.
+    if not services.has_shared_bucket_access(
+        shared_workspaces_list, shared_bucket_name
+    ):
         raise Http404()
+    can_write = services.is_shared_bucket_admin(
+        shared_workspaces_list, shared_bucket_name
+    )
 
     bucket_content = services.get_shared_bucket_content(
         shared_bucket_name, request.user
@@ -660,6 +669,8 @@ def manage_shared_bucket_files(request, shared_workspace_name, shared_bucket_nam
         "shared_workspace_name": shared_workspace_name,
         "bucket_content": bucket_content,
         "workspace_has_errors": workspace_has_errors,
+        "can_write": can_write,
+        **services.export_help_context(),
     }
 
     return render(request, "environment/manage_shared_bucket_files.html", context)
@@ -962,8 +973,37 @@ def get_shared_bucket_content(request, bucket_name):
         "bucket_content": bucket_content,
         "current_dir_path": subdir,
         "parent_dir": parent_subbed_dir[0] if parent_subbed_dir[1] else "",
+        "can_write": services.can_write_shared_bucket(bucket_name, request.user),
+        **services.export_help_context(),
     }
     return render(request, "environment/shared_bucket_files.html", context=context)
+
+
+@require_POST
+@login_required
+@cloud_identity_required
+def export_shared_bucket_file(request, bucket_name):
+    """Ask the API for a download link to one file, like the upload link above."""
+    full_path, generation = services.parse_export_request(
+        request.POST.get("full_path"), request.POST.get("generation")
+    )
+    if full_path is None:
+        return JsonResponse(
+            {
+                "error": "not_found",
+                "message": services.export_refusal_message("not_found"),
+                "export_id": None,
+            },
+            status=400,
+        )
+    result = services.request_shared_bucket_export(
+        bucket_name=bucket_name,
+        full_path=full_path,
+        user=request.user,
+        generation=generation,
+    )
+    payload, status = services.export_result_payload(result)
+    return JsonResponse(payload, status=status)
 
 
 @login_required

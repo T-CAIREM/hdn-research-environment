@@ -5,13 +5,14 @@ from typing import Any, Dict, Iterable, Optional, Tuple
 
 from django.apps import apps
 from django.contrib.sites.shortcuts import get_current_site
+from django.core.cache import cache
 from django.db.models import Model, Q
 from django.urls import NoReverseMatch, reverse
 
 import environment.constants as constants
 import environment.mailers as mailers
 from environment import api
-from environment.config import draft_workbenches_enabled
+from environment.config import draft_workbenches_enabled, get_support_email
 from environment.decorators import handle_api_error
 from environment.deserializers import (
     _active_project_data_group,
@@ -30,6 +31,9 @@ from environment.deserializers import (
 )
 from environment.entities import (
     DatasetsMonitoringEntry,
+    ExportLink,
+    ExportRefusal,
+    ExportSettings,
     QuotaInfo,
     ResearchEnvironment,
     ResearchWorkspace,
@@ -1763,6 +1767,17 @@ def get_simplified_workspace(workspace_project_id: str, user: User):
     return deserialize_simplified_workspace(response.json())
 
 
+def can_write_shared_bucket(bucket_name: str, user: User) -> bool:
+    """Whether the user may upload to or delete from the bucket (owner or
+    read-write sharee), per the API. False when it cannot be determined."""
+    try:
+        bucket = get_shared_bucket(bucket_name, user)
+    except Exception:
+        logger.warning("Could not read shared bucket permissions", exc_info=True)
+        return False
+    return bool(bucket and (bucket.is_owner or bucket.is_admin))
+
+
 def get_shared_bucket(bucket_name: str, user: User):
     if not bucket_name:
         return
@@ -1772,3 +1787,267 @@ def get_shared_bucket(bucket_name: str, user: User):
         logger.error(f"GetSharedBucketFailed: {error_message}")
         raise GetSharedBucketFailed(error_message)
     return deserialize_shared_bucket_details([response.json()])[0]
+
+
+# Shared-bucket file download (export).
+#
+# The workbench API checks, copies and logs every download; the portal only
+# asks for it, the way it asks for a signed upload link, and shows the result.
+
+# Refusal codes the API returns, in the order a user is most likely to meet them.
+EXPORT_REFUSAL_CODES = (
+    "not_authorized",
+    "not_a_shared_bucket",
+    "not_found",
+    "format_not_allowed",
+    "signature_mismatch",
+    "content_refused",
+    "too_large",
+    "quota_exceeded",
+    "export_unavailable",
+)
+
+# Used for the help text only when the API cannot report its own settings.
+# The API's configuration is what decides; these mirror its defaults.
+DEFAULT_EXPORT_EXTENSIONS = (
+    ".pt",
+    ".pth",
+    ".safetensors",
+    ".onnx",
+    ".gguf",
+    ".h5",
+    ".keras",
+    ".tflite",
+    ".pkl",
+    ".joblib",
+    ".rds",
+)
+DEFAULT_EXPORT_MAX_BYTES = 5 * 1024**3
+
+EXPORT_SETTINGS_CACHE_KEY = "environment:shared-bucket-export-settings"
+EXPORT_SETTINGS_CACHE_SECONDS = 300
+EXPORT_SETTINGS_FALLBACK_CACHE_SECONDS = 60
+
+
+def format_byte_size(size: Optional[int]) -> str:
+    """A short human size, e.g. "5 GB" or "1.5 MB" (binary units)."""
+    if size is None:
+        return ""
+    value = float(size)
+    for unit in ("bytes", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            break
+        value /= 1024
+    if unit == "bytes":
+        return f"{int(value)} bytes"
+    return f"{value:.1f}".rstrip("0").rstrip(".") + f" {unit}"
+
+
+def _fallback_export_settings() -> ExportSettings:
+    return ExportSettings(
+        enabled=True,
+        allowed_extensions=list(DEFAULT_EXPORT_EXTENSIONS),
+        max_bytes=DEFAULT_EXPORT_MAX_BYTES,
+    )
+
+
+def _parse_export_settings(data) -> Optional[ExportSettings]:
+    if not isinstance(data, dict):
+        return None
+    extensions = data.get("allowed_extensions")
+    max_bytes = data.get("max_bytes")
+    if not isinstance(extensions, list) or not isinstance(max_bytes, int):
+        return None
+    expiry = data.get("link_expiry_seconds")
+    return ExportSettings(
+        enabled=data.get("enabled") is True,
+        allowed_extensions=[str(extension) for extension in extensions],
+        max_bytes=max_bytes,
+        link_expiry_seconds=expiry if isinstance(expiry, int) else None,
+    )
+
+
+def get_export_settings() -> ExportSettings:
+    """The accepted formats and size cap, as the API is configured.
+
+    Cached briefly. If the API cannot report them, the API's documented
+    defaults are shown instead; the API still decides every request.
+    """
+    cached = cache.get(EXPORT_SETTINGS_CACHE_KEY)
+    if cached is not None:
+        return cached
+    export_settings = None
+    try:
+        response = api.get_export_settings()
+        if response.ok:
+            export_settings = _parse_export_settings(response.json())
+    except Exception:
+        logger.warning("Could not read the export settings from the API", exc_info=True)
+    if export_settings is None:
+        cache.set(
+            EXPORT_SETTINGS_CACHE_KEY,
+            _fallback_export_settings(),
+            EXPORT_SETTINGS_FALLBACK_CACHE_SECONDS,
+        )
+        return _fallback_export_settings()
+    cache.set(EXPORT_SETTINGS_CACHE_KEY, export_settings, EXPORT_SETTINGS_CACHE_SECONDS)
+    return export_settings
+
+
+def export_help_context() -> dict:
+    """Template values for the download help line."""
+    export_settings = get_export_settings()
+    return {
+        "export_enabled": export_settings.enabled,
+        "export_formats": ", ".join(export_settings.allowed_extensions),
+        "export_max_size": format_byte_size(export_settings.max_bytes),
+    }
+
+
+def export_refusal_message(
+    code: str,
+    export_settings: Optional[ExportSettings] = None,
+    retry_after_seconds: Optional[int] = None,
+) -> str:
+    """The text shown to the user for a refusal code."""
+    export_settings = export_settings or get_export_settings()
+    formats = ", ".join(export_settings.allowed_extensions)
+    max_size = format_byte_size(export_settings.max_bytes)
+    if code == "not_authorized":
+        return "You do not have access to this bucket."
+    if code == "not_a_shared_bucket":
+        return "Files can only be downloaded from shared buckets."
+    if code == "not_found":
+        return (
+            "The file no longer exists or has changed since the list was loaded. "
+            "Refresh the list and try again."
+        )
+    if code == "format_not_allowed":
+        return f"This file type cannot be downloaded. Accepted formats: {formats}."
+    if code == "signature_mismatch":
+        return (
+            "The file's content does not match its file type, so it cannot be "
+            "downloaded. Save the model in one of the accepted formats and try again."
+        )
+    if code == "content_refused":
+        return (
+            "This file looks like data rather than a trained model, so it cannot "
+            "be downloaded."
+        )
+    if code == "too_large":
+        return f"The file is larger than the download limit of {max_size} per file."
+    if code == "quota_exceeded":
+        wait = ""
+        if isinstance(retry_after_seconds, int) and retry_after_seconds > 0:
+            minutes = max(1, -(-retry_after_seconds // 60))
+            wait = f" Try again in about {minutes} minute{'s' if minutes != 1 else ''}."
+        return (
+            f"You have reached the download limit for now.{wait or ' Try again later.'}"
+        )
+    return (
+        "Download is not available right now. Please try again later or contact "
+        f"{get_support_email()}."
+    )
+
+
+def request_shared_bucket_export(
+    bucket_name: str,
+    full_path: str,
+    user: User,
+    generation: Optional[int] = None,
+):
+    """Ask the API for a download link to one file in a shared bucket.
+
+    Returns an ExportLink, or an ExportRefusal carrying the API's refusal code
+    and the text to show. The API authorises the user, checks the file, keeps
+    a copy and records the request; the link is for that copy.
+    """
+    try:
+        response = api.export_shared_bucket_file(
+            bucket_name=bucket_name,
+            full_path=full_path,
+            user_email=user.cloud_identity.email,
+            generation=generation,
+        )
+    except Exception:
+        logger.exception(
+            "Shared bucket download request failed: bucket=%s", bucket_name
+        )
+        return ExportRefusal(
+            code="export_unavailable",
+            message=export_refusal_message("export_unavailable"),
+            status=503,
+        )
+
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        data = {}
+
+    if response.ok and data.get("signed_url"):
+        return ExportLink(
+            signed_url=data["signed_url"],
+            filename=data.get("filename") or full_path.rsplit("/", 1)[-1],
+            export_id=data.get("export_id"),
+            size=data.get("size"),
+            format=data.get("format"),
+            expires_in=data.get("expires_in"),
+        )
+
+    code = data.get("error")
+    if code not in EXPORT_REFUSAL_CODES:
+        code = "export_unavailable"
+    retry_after = data.get("retry_after_seconds")
+    status = response.status_code if 400 <= response.status_code < 600 else 502
+    logger.warning(
+        "Shared bucket download refused: code=%s status=%s export_id=%s bucket=%s",
+        code,
+        response.status_code,
+        data.get("export_id"),
+        bucket_name,
+    )
+    return ExportRefusal(
+        code=code,
+        message=export_refusal_message(code, retry_after_seconds=retry_after),
+        export_id=data.get("export_id"),
+        retry_after_seconds=retry_after if isinstance(retry_after, int) else None,
+        status=status,
+    )
+
+
+def parse_export_request(full_path, generation) -> Tuple[Optional[str], Optional[int]]:
+    """Validate the file path and generation a page sent; (None, None) if invalid."""
+    if not isinstance(full_path, str) or not full_path or full_path.endswith("/"):
+        return None, None
+    if generation in (None, ""):
+        return full_path, None
+    try:
+        generation = int(generation)
+    except (TypeError, ValueError):
+        return None, None
+    if generation <= 0:
+        return None, None
+    return full_path, generation
+
+
+def export_result_payload(result) -> Tuple[dict, int]:
+    """JSON body and HTTP status for a view to return."""
+    if isinstance(result, ExportLink):
+        return {
+            "signed_url": result.signed_url,
+            "filename": result.filename,
+            "export_id": result.export_id,
+            "size": result.size,
+            "format": result.format,
+            "expires_in": result.expires_in,
+        }, 200
+    payload = {
+        "error": result.code,
+        "message": result.message,
+        "export_id": result.export_id,
+    }
+    if result.retry_after_seconds is not None:
+        payload["retry_after_seconds"] = result.retry_after_seconds
+    return payload, result.status

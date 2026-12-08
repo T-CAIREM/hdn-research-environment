@@ -328,9 +328,13 @@ def deserialize_shared_bucket_objects(data: dict) -> Iterable[SharedBucketObject
         SharedBucketObject(
             type=bucket_object["type"],
             name=bucket_object["name"],
-            size=bucket_object["size"],
-            modification_time=bucket_object["modification_time"],
+            size=bucket_object.get("size"),
+            modification_time=bucket_object.get("modification_time"),
             full_path=bucket_object["full_path"],
+            size_bytes=bucket_object.get("size_bytes"),
+            generation=bucket_object.get("generation"),
+            exportable=bucket_object.get("exportable") is True,
+            export_refusal=bucket_object.get("export_refusal"),
         )
         for bucket_object in data
     ]

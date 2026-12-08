@@ -674,6 +674,34 @@ def get_shared_bucket_content(request, bucket_name):
 @login_required
 @cloud_identity_required
 @session_user_only
+def export_shared_bucket_file(request, bucket_name):
+    data = json.loads(request.body)
+    full_path, generation = services.parse_export_request(
+        data.get("full_path"), data.get("generation")
+    )
+    if full_path is None:
+        return JsonResponse(
+            {
+                "error": "not_found",
+                "message": services.export_refusal_message("not_found"),
+                "export_id": None,
+            },
+            status=400,
+        )
+    result = services.request_shared_bucket_export(
+        bucket_name=bucket_name,
+        full_path=full_path,
+        user=request.user,
+        generation=generation,
+    )
+    payload, status = services.export_result_payload(result)
+    return JsonResponse(payload, status=status)
+
+
+@require_POST
+@login_required
+@cloud_identity_required
+@session_user_only
 def create_shared_bucket_directory(request, bucket_name):
     data = json.loads(request.body)
     user = request.user

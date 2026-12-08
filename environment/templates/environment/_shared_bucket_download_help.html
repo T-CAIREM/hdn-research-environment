@@ -1,0 +1,29 @@
+{% comment %}
+  Researcher-facing help for taking a trained model out of the platform.
+  Expects export_enabled, export_formats and export_max_size in the context
+  (services.export_help_context).
+{% endcomment %}
+<div id="download-help" class="alert alert-info mt-2" role="note">
+  {% if export_enabled %}
+    <p class="mb-1">
+      <strong>Downloading a model:</strong> save the trained model file from your workbench into this shared bucket, then use
+      <em>Download</em> next to the file here.
+    </p>
+    <p class="mb-1">
+      Accepted formats: {{ export_formats }}. Up to {{ export_max_size }} per file.
+    </p>
+    <details>
+      <summary>What happens when I download, and why might a download be refused?</summary>
+      <ul class="mb-0 mt-1">
+        <li>Each file is checked before the download starts: its type must be one of the accepted formats, its content must match that type, and it must be within the size limit.</li>
+        <li>Pickle, joblib and R object files must hold a model; files that contain only data tables are refused.</li>
+        <li>Datasets and derived data cannot be downloaded this way. Every download is recorded, and the platform keeps a copy of each downloaded file.</li>
+        <li>There is a limit on how much each person can download in a day. If you reach it, try again later.</li>
+        <li>The download link is valid for a short time. If it expires, select <em>Download</em> again.</li>
+        <li>If a download is refused, the message gives the reason and a reference you can quote to support.</li>
+      </ul>
+    </details>
+  {% else %}
+    <p class="mb-0">Downloading files from shared buckets is not available yet.</p>
+  {% endif %}
+</div>
