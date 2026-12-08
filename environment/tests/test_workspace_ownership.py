@@ -671,10 +671,12 @@ class WorkbenchActionsTestCase(ListsAndApiMixin, TestCase):
                 {"gcp_project_id": OTHER_WORKSPACE, "service_account_name": OTHER_SA},
             )
             self.assertEqual(response.status_code, 200, name)
+            # Leaving: the user removes themselves, as themselves.
             self.api_calls["remove_workbench_collaborators"].assert_called_once_with(
                 workspace_project_id=OTHER_WORKSPACE,
                 service_account_name=OTHER_SA,
                 collaborators=["member@cloud.example.com"],
+                user_email="member@cloud.example.com",
             )
 
     def test_leave_is_only_for_a_workbench_shared_with_the_user(self):

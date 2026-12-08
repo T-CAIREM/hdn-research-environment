@@ -449,15 +449,15 @@ def update_workspace_billing_account(
 def get_workbench_collaborators(
     workspace_project_id: str,
     service_account_name: str,
+    user_email: Optional[str] = None,
 ) -> Request:
-    return Request(
-        "GET",
-        url="/workbench/collaborators",
-        params={
-            "workspace_project_id": workspace_project_id,
-            "service_account_name": service_account_name,
-        },
-    )
+    params = {
+        "workspace_project_id": workspace_project_id,
+        "service_account_name": service_account_name,
+    }
+    if user_email:
+        params["user_email"] = user_email
+    return Request("GET", url="/workbench/collaborators", params=params)
 
 
 @api_request
@@ -465,12 +465,15 @@ def add_workbench_collaborators(
     workspace_project_id: str,
     service_account_name: str,
     collaborators: list[str],
+    user_email: Optional[str] = None,
 ) -> Request:
     json = {
         "workspace_project_id": workspace_project_id,
         "service_account_name": service_account_name,
         "collaborators": collaborators,
     }
+    if user_email:
+        json["user_email"] = user_email
     return Request("POST", url="/workbench/collaborators", json=json)
 
 
@@ -479,12 +482,15 @@ def remove_workbench_collaborators(
     workspace_project_id: str,
     service_account_name: str,
     collaborators: list[str],
+    user_email: Optional[str] = None,
 ) -> Request:
     json = {
         "workspace_project_id": workspace_project_id,
         "service_account_name": service_account_name,
         "collaborators": collaborators,
     }
+    if user_email:
+        json["user_email"] = user_email
     return Request("DELETE", url="/workbench/collaborators", json=json)
 
 
@@ -492,22 +498,26 @@ def remove_workbench_collaborators(
 def get_workbench_notifications(
     workspace_project_id: str,
     service_account_name: str,
+    user_email: Optional[str] = None,
 ) -> Request:
-    return Request(
-        "GET",
-        url="/workbench/notifications",
-        params={
-            "workspace_project_id": workspace_project_id,
-            "service_account_name": service_account_name,
-        },
-    )
+    params = {
+        "workspace_project_id": workspace_project_id,
+        "service_account_name": service_account_name,
+    }
+    if user_email:
+        params["user_email"] = user_email
+    return Request("GET", url="/workbench/notifications", params=params)
 
 
 @api_request
-def mark_notification_as_viewed(notification_id: int) -> Request:
+def mark_notification_as_viewed(
+    notification_id: int, user_email: Optional[str] = None
+) -> Request:
     json = {
         "notification_id": notification_id,
     }
+    if user_email:
+        json["user_email"] = user_email
     return Request("POST", url="/workbench/mark-notification-viewed", json=json)
 
 
@@ -515,11 +525,14 @@ def mark_notification_as_viewed(notification_id: int) -> Request:
 def clear_all_notifications(
     workspace_project_id: str,
     service_account_name: str,
+    user_email: Optional[str] = None,
 ) -> Request:
     json = {
         "workspace_project_id": workspace_project_id,
         "service_account_name": service_account_name,
     }
+    if user_email:
+        json["user_email"] = user_email
     return Request("DELETE", url="/workbench/notifications", json=json)
 
 

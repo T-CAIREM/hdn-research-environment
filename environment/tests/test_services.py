@@ -1037,6 +1037,7 @@ class GetWorkbenchCollaboratorsTestCase(TestCase):
         mock_get_workbench_collaborators.assert_called_once_with(
             workspace_project_id="proj-abc",
             service_account_name="sa-abc",
+            user_email=None,
         )
         self.assertEqual(
             result,
@@ -1096,6 +1097,7 @@ class AddWorkbenchCollaboratorTestCase(TestCase):
             workspace_project_id="proj-abc",
             service_account_name="sa-abc",
             collaborators=["user@healthdatanexus.ai"],
+            user_email=None,
         )
 
         self.assertIs(result, mock_response)
@@ -1117,6 +1119,7 @@ class RemoveWorkbenchCollaboratorTestCase(TestCase):
             workspace_project_id="proj-abc",
             service_account_name="sa-abc",
             collaborators=["user@healthdatanexus.ai"],
+            user_email=None,
         )
 
         self.assertIs(result, mock_response)

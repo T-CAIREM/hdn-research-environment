@@ -159,10 +159,13 @@ def _remove_expired_collaborations(
             _log_dry_run(task, "remove_collaborator", user.pk, environment, project)
             continue
         try:
+            # The user removes their own collaboration, which the API allows
+            # without workspace ownership.
             remove_workbench_collaborator(
                 workspace_project_id=environment.workspace_name,
                 service_account_name=environment.service_account_name,
                 collaborator_email=user.cloud_identity.email,
+                user=user,
             )
         except WORKBENCH_CALL_ERRORS:
             _log_workbench_call_failed(

@@ -560,6 +560,7 @@ class WorkbenchOwnershipTestCase(TestCase):
             workspace_project_id=OWNER_WORKSPACE,
             service_account_name=OWNER_SA,
             collaborator_email="other@example.com",
+            user=self.owner,
         )
 
     @patch("environment.services.add_workbench_collaborator")
@@ -678,7 +679,7 @@ class WorkbenchOwnershipTestCase(TestCase):
             url, data=json.dumps(body), content_type="application/json"
         )
         self.assertEqual(response.status_code, 200)
-        mock_mark.assert_called_once_with(7)
+        mock_mark.assert_called_once_with(7, user=self.owner)
 
 
 @skipIf(

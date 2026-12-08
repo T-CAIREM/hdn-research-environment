@@ -258,6 +258,7 @@ class RequestSharedBucketExportTestCase(TestCase):
             ("signature_mismatch", 422),
             ("content_refused", 422),
             ("too_large", 413),
+            ("not_checkable", 422),
             ("quota_exceeded", 429),
             ("export_busy", 503),
             ("export_unavailable", 503),
@@ -385,6 +386,21 @@ class RequestSharedBucketExportTestCase(TestCase):
         self.assertEqual(payload["retry_after_seconds"], 5)
         self.assertTrue(all("INFO" in line for line in logs.output))
         self.assertNotIn("refused", "\n".join(logs.output))
+
+    @patch("environment.api.export_shared_bucket_file")
+    def test_file_that_could_not_be_checked_is_a_refusal(self, mock_export):
+        mock_export.return_value = api_response(
+            422, {"error": "not_checkable", "message": "x", "export_id": "e"}
+        )
+        result = request_shared_bucket_export(BUCKET, "model.pt", self.user)
+        self.assertEqual(result.code, "not_checkable")
+        self.assertEqual(result.status, 422)
+        self.assertEqual(
+            result.message,
+            "This file could not be checked for export; contact support if it is "
+            "a model you need.",
+        )
+        self.assertNotIn("retry", export_result_payload(result)[0])
 
     @patch("environment.api.export_shared_bucket_file")
     def test_busy_answer_without_a_wait(self, mock_export):

@@ -123,6 +123,17 @@ def shared_workspace(
     )
 
 
+def billing_check_user(request, workspace):
+    """The user the workbench API checks a billing change against.
+
+    The owner is named, so the API checks ownership too. A member connecting
+    a billing account to a workspace without one is checked here only (the
+    workspace is listed for them and has no billing account), as the API
+    accepts a named user only when that user owns the workspace.
+    """
+    return request.user if workspace.is_owner is True else None
+
+
 def billable_workspace(request, gcp_project_id):
     """A workspace whose billing account the user may set.
 

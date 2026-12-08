@@ -268,7 +268,10 @@ def is_owned_billing_account_share(
 
 
 def is_workbench_notification(
-    workspace_project_id: str, service_account_name: str, notification_id
+    workspace_project_id: str,
+    service_account_name: str,
+    notification_id,
+    user: Optional[User] = None,
 ) -> bool:
     """Whether the notification belongs to this workbench."""
     return any(
@@ -276,6 +279,7 @@ def is_workbench_notification(
         for notification in get_workbench_notifications(
             workspace_project_id=workspace_project_id,
             service_account_name=service_account_name,
+            user=user,
         )
         if isinstance(notification, dict)
     )
@@ -1745,12 +1749,20 @@ def update_workspace_billing_account(
     return response
 
 
+def _acting_email(user: Optional[User]) -> Optional[str]:
+    """The cloud identity email the API checks ownership against, if any."""
+    return user.cloud_identity.email if user is not None else None
+
+
 def get_workbench_collaborators(
-    workspace_project_id: str, service_account_name: str
+    workspace_project_id: str,
+    service_account_name: str,
+    user: Optional[User] = None,
 ) -> list:
     response = api.get_workbench_collaborators(
         workspace_project_id=workspace_project_id,
         service_account_name=service_account_name,
+        user_email=_acting_email(user),
     )
 
     if not response.ok:
@@ -1773,19 +1785,24 @@ def get_workbench_collaborators(
 @handle_api_error(
     "Workbench Collaborator Addition",
     AddWorkbenchCollaboratorFailed,
-    lambda workspace_project_id, service_account_name, collaborator_email: {
+    lambda workspace_project_id, service_account_name, collaborator_email, user=None: {
         "workspace_project_id": workspace_project_id,
         "service_account_name": service_account_name,
         "collaborator_email": collaborator_email,
     },
 )
 def add_workbench_collaborator(
-    workspace_project_id: str, service_account_name: str, collaborator_email: str
+    workspace_project_id: str,
+    service_account_name: str,
+    collaborator_email: str,
+    user: Optional[User] = None,
 ):
+    """With `user`, the API checks that user owns the workspace."""
     response = api.add_workbench_collaborators(
         workspace_project_id=workspace_project_id,
         service_account_name=service_account_name,
         collaborators=[collaborator_email],
+        user_email=_acting_email(user),
     )
     return response
 
@@ -1793,29 +1810,38 @@ def add_workbench_collaborator(
 @handle_api_error(
     "Workbench Collaborator Removal",
     RemoveWorkbenchCollaboratorFailed,
-    lambda workspace_project_id, service_account_name, collaborator_email: {
+    lambda workspace_project_id, service_account_name, collaborator_email, user=None: {
         "workspace_project_id": workspace_project_id,
         "service_account_name": service_account_name,
         "collaborator_email": collaborator_email,
     },
 )
 def remove_workbench_collaborator(
-    workspace_project_id: str, service_account_name: str, collaborator_email: str
+    workspace_project_id: str,
+    service_account_name: str,
+    collaborator_email: str,
+    user: Optional[User] = None,
 ):
+    """With `user`, the API checks that user owns the workspace, or that the
+    user is removing themselves."""
     response = api.remove_workbench_collaborators(
         workspace_project_id=workspace_project_id,
         service_account_name=service_account_name,
         collaborators=[collaborator_email],
+        user_email=_acting_email(user),
     )
     return response
 
 
 def get_workbench_notifications(
-    workspace_project_id: str, service_account_name: str
+    workspace_project_id: str,
+    service_account_name: str,
+    user: Optional[User] = None,
 ) -> list:
     response = api.get_workbench_notifications(
         workspace_project_id=workspace_project_id,
         service_account_name=service_account_name,
+        user_email=_acting_email(user),
     )
 
     if not response.ok:
@@ -1835,8 +1861,12 @@ def get_workbench_notifications(
     return notifications_data.get("notifications", [])
 
 
-def mark_notification_as_viewed(notification_id: int) -> bool:
-    response = api.mark_notification_as_viewed(notification_id=notification_id)
+def mark_notification_as_viewed(
+    notification_id: int, user: Optional[User] = None
+) -> bool:
+    response = api.mark_notification_as_viewed(
+        notification_id=notification_id, user_email=_acting_email(user)
+    )
 
     if not response.ok:
         try:
@@ -1857,11 +1887,14 @@ def mark_notification_as_viewed(notification_id: int) -> bool:
 
 
 def clear_all_notifications(
-    workspace_project_id: str, service_account_name: str
+    workspace_project_id: str,
+    service_account_name: str,
+    user: Optional[User] = None,
 ) -> bool:
     response = api.clear_all_notifications(
         workspace_project_id=workspace_project_id,
         service_account_name=service_account_name,
+        user_email=_acting_email(user),
     )
 
     if not response.ok:
@@ -1927,6 +1960,7 @@ EXPORT_REFUSAL_CODES = (
     "signature_mismatch",
     "content_refused",
     "too_large",
+    "not_checkable",
     "quota_exceeded",
     "export_busy",
     "export_unavailable",
@@ -2073,6 +2107,11 @@ def export_refusal_message(
         return (
             "This file looks like data rather than a trained model, so it cannot "
             "be downloaded."
+        )
+    if code == "not_checkable":
+        return (
+            "This file could not be checked for export; contact support if it is "
+            "a model you need."
         )
     if code == "too_large":
         return f"The file is larger than the download limit of {max_size} per file."

@@ -750,6 +750,7 @@ def leave_shared_environment(request):
         workspace_project_id=workbench.workspace_name,
         service_account_name=workbench.service_account_name,
         collaborator_email=request.user.cloud_identity.email,
+        user=request.user,
     )
     return JsonResponse({})
 
@@ -897,6 +898,7 @@ def manage_collaborative_environment(
                         workspace_project_id=workspace_project_id,
                         service_account_name=service_account_name,
                         collaborator_email=collaborator_email,
+                        user=request.user,
                     )
                     return redirect(request.path)
                 except services.PublishedProjectAccessFailed as e:
@@ -909,6 +911,7 @@ def manage_collaborative_environment(
                     workspace_project_id=workspace_project_id,
                     service_account_name=service_account_name,
                     collaborator_email=collaborator_email,
+                    user=request.user,
                 )
                 return redirect(request.path)
 
@@ -916,10 +919,15 @@ def manage_collaborative_environment(
             notification_id = request.POST.get("notification_id")
             if notification_id:
                 if not services.is_workbench_notification(
-                    workspace_project_id, service_account_name, notification_id
+                    workspace_project_id,
+                    service_account_name,
+                    notification_id,
+                    user=request.user,
                 ):
                     raise Http404()
-                success = services.mark_notification_as_viewed(notification_id)
+                success = services.mark_notification_as_viewed(
+                    notification_id, user=request.user
+                )
                 if request.headers.get("X-Requested-With") == "XMLHttpRequest":
                     return JsonResponse({"success": success})
                 return redirect(request.path)
@@ -928,6 +936,7 @@ def manage_collaborative_environment(
             success = services.clear_all_notifications(
                 workspace_project_id=workspace_project_id,
                 service_account_name=service_account_name,
+                user=request.user,
             )
             if request.headers.get("X-Requested-With") == "XMLHttpRequest":
                 return JsonResponse({"success": success})
@@ -936,11 +945,13 @@ def manage_collaborative_environment(
     collaborators = services.get_workbench_collaborators(
         workspace_project_id=workspace_project_id,
         service_account_name=service_account_name,
+        user=request.user,
     )
 
     notifications = services.get_workbench_notifications(
         workspace_project_id=workspace_project_id,
         service_account_name=service_account_name,
+        user=request.user,
     )
 
     context = {
@@ -1354,9 +1365,8 @@ def update_workspace_billing_account(
 ):
     try:
         # A workspace the user owns, or a member's workspace without billing.
-        workspace_project_id = ownership.billable_workspace(
-            request, workspace_project_id
-        ).gcp_project_id
+        billable = ownership.billable_workspace(request, workspace_project_id)
+        workspace_project_id = billable.gcp_project_id
     except (ownership.TargetNotFound, ownership.OwnershipListsUnavailable):
         # Raised errors are rendered by try_except_context_decorator; redirect
         # with a message instead so the refusal is explicit.
@@ -1376,7 +1386,7 @@ def update_workspace_billing_account(
             services.update_workspace_billing_account(
                 form.cleaned_data["workspace_project_id"],
                 form.cleaned_data["billing_account_id"],
-                user=request.user,
+                user=ownership.billing_check_user(request, billable),
             )
             messages.success(
                 request,

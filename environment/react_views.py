@@ -329,6 +329,7 @@ def leave_shared_environment(request):
         workspace_project_id=workbench.workspace_name,
         service_account_name=workbench.service_account_name,
         collaborator_email=request.user.cloud_identity.email,
+        user=request.user,
     )
     return HttpResponse(status=200)
 
@@ -777,7 +778,7 @@ def update_workspace_billing_account(request):
         services.update_workspace_billing_account(
             form.cleaned_data["workspace_project_id"],
             form.cleaned_data["billing_account_id"],
-            user=user,
+            user=ownership.billing_check_user(request, workspace),
         )
     return HttpResponse(status=200)
 
@@ -850,11 +851,13 @@ def get_collaborative_environment(
     collaborators = services.get_workbench_collaborators(
         workspace_project_id=workbench.workspace_name,
         service_account_name=workbench.service_account_name,
+        user=request.user,
     )
 
     notifications = services.get_workbench_notifications(
         workspace_project_id=workbench.workspace_name,
         service_account_name=workbench.service_account_name,
+        user=request.user,
     )
 
     return JsonResponse(
@@ -900,6 +903,7 @@ def add_collaborator(request, workspace_project_id, service_account_name):
         workspace_project_id=workbench.workspace_name,
         service_account_name=workbench.service_account_name,
         collaborator_email=collaborator_email,
+        user=request.user,
     )
     return HttpResponse(status=200)
 
@@ -923,6 +927,7 @@ def remove_collaborator(request, workspace_project_id, service_account_name):
         workspace_project_id=workbench.workspace_name,
         service_account_name=workbench.service_account_name,
         collaborator_email=collaborator_email,
+        user=request.user,
     )
     return HttpResponse(status=200)
 
@@ -944,11 +949,14 @@ def mark_notification_viewed(request):
     if not notification_id:
         return HttpResponse("Missing notification ID", status=400)
     if not services.is_workbench_notification(
-        workbench.workspace_name, workbench.service_account_name, notification_id
+        workbench.workspace_name,
+        workbench.service_account_name,
+        notification_id,
+        user=request.user,
     ):
         raise ownership.TargetNotFound()
 
-    success = services.mark_notification_as_viewed(notification_id)
+    success = services.mark_notification_as_viewed(notification_id, user=request.user)
     return JsonResponse({"success": success})
 
 
@@ -965,6 +973,7 @@ def clear_all_notifications(request, workspace_project_id, service_account_name)
     success = services.clear_all_notifications(
         workspace_project_id=workbench.workspace_name,
         service_account_name=workbench.service_account_name,
+        user=request.user,
     )
     return JsonResponse({"success": success})
 

@@ -197,6 +197,7 @@ class StopEnvironmentsWithExpiredAccessTestCase(TestCase):
             workspace_project_id="proj-other",
             service_account_name="wb-shared-sa",
             collaborator_email=self.user.cloud_identity.email,
+            user=self.user,
         )
         mock_stop.assert_not_called()
         mock_terminate.assert_not_called()
@@ -570,10 +571,12 @@ class ExpiredAccessEnforceRegressionTestCase(ExpiredAccessFixtureMixin, TestCase
             self.user.id, ["wb-expired", "wb-collaborative"]
         )
 
+        # The user removes their own collaboration.
         mock_remove.assert_called_once_with(
             workspace_project_id="proj-other",
             service_account_name="wb-collaborative-sa",
             collaborators=[self.user.cloud_identity.email],
+            user_email=self.user.cloud_identity.email,
         )
         self.assertEqual(
             [

@@ -5,7 +5,7 @@ HTTP request at the session layer: method, path, query and JSON body. The
 expected requests match the workbench API's request schemas, which refuse
 unknown fields, so a field added here must be added to the API first. These
 shapes need the API release that accepts user_email on bucket deletion,
-billing changes, quotas and workflow status.
+billing changes, quotas, workflow status, collaborators and notifications.
 """
 
 import json
@@ -18,8 +18,10 @@ from django.test import TestCase
 from django.urls import reverse
 
 from environment.entities import EnvironmentType
+from project.models import AccessPolicy
 from environment.models import BucketSharingInvite, Workflow
 from environment.tasks import stop_environments_with_expired_access
+from environment.tests.test_acting_user import make_project
 from environment.tests.test_workspace_ownership import (
     OTHER_INSTANCE,
     OTHER_SA,
@@ -219,6 +221,7 @@ class ApiRequestShapesTestCase(TestCase):
                     "workspace_project_id": OTHER_WORKSPACE,
                     "service_account_name": OTHER_SA,
                     "collaborators": [EMAIL],
+                    "user_email": EMAIL,
                 },
             ),
             (
@@ -229,6 +232,7 @@ class ApiRequestShapesTestCase(TestCase):
                     "workspace_project_id": OWN_WORKSPACE,
                     "service_account_name": OWN_SA,
                     "collaborators": ["someone@example.com"],
+                    "user_email": EMAIL,
                 },
             ),
         )
@@ -367,6 +371,84 @@ class ApiRequestShapesTestCase(TestCase):
                     "workspace_project_id": OTHER_WORKSPACE,
                     "service_account_name": OTHER_SA,
                     "collaborators": [EMAIL],
+                    "user_email": EMAIL,
+                },
+            ),
+        )
+
+    def test_collaborator_management_names_the_owner(self):
+        self.workspaces[0].workbenches[0].project = make_project(
+            "open-dataset", AccessPolicy.OPEN
+        )
+        self.responses["/workbench/collaborators"] = {"collaborators": []}
+        self.responses["/workbench/notifications"] = {"notifications": [{"id": 7}]}
+        kwargs = {"workspace_project_id": OWN_WORKSPACE, "service_account_name": OWN_SA}
+        self.call(
+            "GET",
+            "react_views.get_collaborative_environment",
+            kwargs={**kwargs, "environment_name": OWN_INSTANCE},
+        )
+        self.call(
+            "POST",
+            "react_views.add_collaborator",
+            {"collaborator_email": "someone@example.com"},
+            kwargs=kwargs,
+        )
+        self.call(
+            "POST",
+            "react_views.mark_notification_viewed",
+            {**kwargs, "notification_id": 7},
+        )
+        self.call("POST", "react_views.clear_all_notifications", kwargs=kwargs)
+        target = {"workspace_project_id": OWN_WORKSPACE, "service_account_name": OWN_SA}
+        self.assert_sent(
+            ("GET", "/workbench/collaborators", {**target, "user_email": EMAIL}, None),
+            ("GET", "/workbench/notifications", {**target, "user_email": EMAIL}, None),
+            (
+                "POST",
+                "/workbench/collaborators",
+                {},
+                {
+                    **target,
+                    "collaborators": ["someone@example.com"],
+                    "user_email": EMAIL,
+                },
+            ),
+            ("GET", "/workbench/notifications", {**target, "user_email": EMAIL}, None),
+            (
+                "POST",
+                "/workbench/mark-notification-viewed",
+                {},
+                {"notification_id": 7, "user_email": EMAIL},
+            ),
+            ("DELETE", "/workbench/notifications", {}, {**target, "user_email": EMAIL}),
+        )
+
+    def test_member_connecting_billing_is_checked_by_the_portal(self):
+        """The API accepts a named user only as the workspace owner, so a member
+        connecting billing to a workspace without one is not named; the portal
+        has checked that the workspace is listed for them and has none."""
+        self.workspaces.append(
+            make_workspace(
+                gcp_project_id="workspace-no-billing", is_owner=False, billing=None
+            )
+        )
+        self.call(
+            "POST",
+            "react_views.update_workspace_billing_account",
+            {
+                "workspace_project_id": "workspace-no-billing",
+                "billing_account_id": "billing-own",
+            },
+        )
+        self.assert_sent(
+            (
+                "POST",
+                "/workspace/update_billing",
+                {},
+                {
+                    "workspace_project_id": "workspace-no-billing",
+                    "billing_account_id": "billing-own",
                 },
             ),
         )
