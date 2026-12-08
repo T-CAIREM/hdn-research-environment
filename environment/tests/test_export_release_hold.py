@@ -831,6 +831,84 @@ class StaffReviewTestCase(TestCase):
             self.assertIn(text, content)
         self.assertNotIn("no_text_either", content)
 
+    def test_queue_shows_how_long_each_has_waited(self):
+        answer = api_answer(
+            200,
+            {
+                "exports": [self.staff_record(state_changed_at="2026-12-08T11:30:00Z")],
+                "total": 1,
+                "next_cursor": None,
+            },
+        )
+        with patch("environment.api.list_export_reviews", return_value=answer):
+            content = self.client.get(reverse("export_review_queue")).content.decode()
+        self.assertIn("Waiting since", content)
+        from django.utils.dateformat import format as date_format
+        from django.utils.dateparse import parse_datetime
+        from django.utils.timezone import localtime
+
+        self.assertIn(
+            date_format(
+                localtime(parse_datetime("2026-12-08T11:30:00Z")), "j M Y, H:i"
+            ),
+            content,
+        )
+        with patch(
+            "environment.api.list_export_reviews",
+            return_value=api_answer(404, {"error": "not_found"}),
+        ):
+            content = self.client.get(
+                reverse("export_review_queue"), {"cursor": "stale"}
+            ).content.decode()
+        self.assertIn("That page of the queue no longer exists.", content)
+        self.assertIn("First page", content)
+
+    def test_reviewer_identity_refusals_are_worded(self):
+        for answer, expected in (
+            (
+                api_answer(400, {"error": "staff_email_required"}),
+                "The portal did not send your reviewer identity.",
+            ),
+            (
+                api_answer(400, {"detail": [{"loc": ["staff_email"]}]}),
+                "the reviewer identity must be a full email address",
+            ),
+        ):
+            with patch("environment.api.list_export_reviews", return_value=answer):
+                content = self.client.get(
+                    reverse("export_review_queue")
+                ).content.decode()
+            self.assertIn(expected, content)
+            with patch("environment.api.get_export_review", return_value=answer):
+                content = self.client.get(
+                    reverse("export_review_detail", kwargs={"export_id": EXPORT_ID})
+                ).content.decode()
+            self.assertIn(expected, content)
+
+    def test_note_limits_are_shown(self):
+        content = self.detail_with({"fully_checked": True})
+        self.assertEqual(content.count("Up to 1,000 characters."), 3)
+        self.assertEqual(content.count('maxlength="1000"'), 3)
+        with patch("environment.api.deny_export") as api:
+            response = self.post(
+                "export_review_deny",
+                {"deny_reason": "other", "requester_note": "x" * 1001},
+            )
+        api.assert_not_called()
+
+    def test_new_action_names_in_words(self):
+        content = self.detail_with(
+            {"fully_checked": True},
+            actions=[
+                {"action": "copy_unattached", "actor": None, "at": None},
+                {"action": "check_not_finished", "actor": None, "at": None},
+            ],
+        )
+        self.assertIn(
+            "Review copy finished after the request had moved on (kept)", content
+        )
+        self.assertIn("Check did not finish; request refused", content)
+
     def test_actions_need_post_and_csrf(self):
         for name in (
             "export_review_release",
@@ -1265,3 +1343,50 @@ class RequesterOutcomesTestCase(TestCase):
             "message", flat=True
         )
         self.assertIn('Reviewer\'s note: "See the DUA."', message)
+
+    def test_expired_reason_decides_the_explanation(self):
+        content = self.page(
+            [
+                record("expired", expired_reason="link_window"),
+                record(
+                    "expired",
+                    export_id=OTHER_EXPORT_ID,
+                    expired_reason="unreviewed",
+                    reviewed_at="2026-12-09T10:00:00Z",
+                ),
+            ]
+        )
+        self.assertEqual(
+            content.count("The time to get download links for this released file"), 1
+        )
+        self.assertEqual(
+            content.count("No staff member reviewed the request in time"), 1
+        )
+
+    def test_a_check_that_did_not_finish_ends_the_follow_up(self):
+        ExportRequestNotice.objects.create(
+            user=self.user, export_id=EXPORT_ID, state="checking"
+        )
+        answer = api_answer(
+            200, record("refused", error="check_did_not_finish", reason=None)
+        )
+        with patch("environment.api.get_export_request", return_value=answer):
+            data = self.client.get(
+                reverse("shared_bucket_export_status", kwargs={"export_id": EXPORT_ID})
+            ).json()
+        self.assertEqual((data["state"], data["done"]), ("refused", True))
+        self.assertEqual(
+            data["message"],
+            "The check of this file did not finish. Request the download again.",
+        )
+        with patch(
+            "environment.api.list_export_requests",
+            return_value=api_answer(
+                200, {"exports": [record("refused", error="check_did_not_finish")]}
+            ),
+        ):
+            export_requests.notify_decisions(self.user)
+        (message,) = Notification.objects.filter(recipient=self.user).values_list(
+            "message", flat=True
+        )
+        self.assertIn("The check of this file did not finish.", message)

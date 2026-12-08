@@ -305,6 +305,11 @@ class ExportRequest:
     # The reviewer's note to the requester (review_note stays with staff).
     deny_note: Optional[str] = None
     link_window_ends_at: Optional[datetime] = None
+    # expired: "unreviewed" (nobody reviewed it in time) or "link_window"
+    # (released; the time to obtain links ended).
+    expired_reason: Optional[str] = None
+    # When the request entered its state (staff views); the queue's order.
+    state_changed_at: Optional[datetime] = None
 
 
 @dataclass

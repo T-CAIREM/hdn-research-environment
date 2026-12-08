@@ -28,6 +28,7 @@
       <table class="table table-sm" id="export-review-queue">
         <thead>
           <tr>
+            <th>{% if state == "pending_release" %}Waiting since{% else %}In this state since{% endif %}</th>
             <th>Requested</th>
             <th>Requester</th>
             <th>Workspace</th>
@@ -43,7 +44,12 @@
         <tbody>
         {% for item in requests %}
           <tr>
-            <td>{{ item.record.requested_at|date:"j M Y, H:i"|default:"" }}<br><small class="text-muted">{{ item.record.requested_at|timesince }} ago</small></td>
+            <td>
+              {% if item.record.state_changed_at %}
+                {{ item.record.state_changed_at|date:"j M Y, H:i" }}<br><small class="text-muted">{{ item.record.state_changed_at|timesince }} ago</small>
+              {% endif %}
+            </td>
+            <td>{{ item.record.requested_at|date:"j M Y, H:i"|default:"" }}</td>
             <td>{{ item.record.user_email }}</td>
             <td>{{ item.record.workspace_project_number|default:"" }}</td>
             <td>{{ item.record.bucket_name }}/{{ item.record.object_name }}</td>

@@ -110,7 +110,14 @@ REVIEW_MESSAGES = {
     ),
     "invalid_deny_reason": "Choose one of the listed reasons.",
     "staff_email_required": (
-        "The request could not be completed. Please contact support."
+        "The portal did not send your reviewer identity. Make sure your account "
+        "has a cloud identity email, then contact support."
+    ),
+    # A 400 without a code: the API's own request check.
+    "bad_request": (
+        "The workbench API did not accept this request: the reviewer identity "
+        "must be a full email address and notes at most 1,000 characters. "
+        "Contact support if this persists."
     ),
     "not_found": "This export request was not found.",
     "not_inspectable": (
@@ -135,6 +142,8 @@ ACTION_LABELS = {
     "copy_failed": "Review copy failed",
     "delete_copy": "Review copy deleted",
     "delete_copy_refused": "Review copy deletion refused by storage",
+    "copy_unattached": "Review copy finished after the request had moved on (kept)",
+    "check_not_finished": "Check did not finish; request refused",
 }
 
 # What the automatic checks did not read, by the API's stable code.
@@ -202,6 +211,8 @@ def _send(call, messages: dict):
     if response.ok:
         return data
     code = data.get("error") if isinstance(data.get("error"), str) else None
+    if code is None and response.status_code == 400 and "bad_request" in messages:
+        code = "bad_request"
     logger.warning(
         "Export request refused: status=%s code=%s", response.status_code, code
     )
@@ -280,6 +291,8 @@ def _record(data) -> Optional[ExportRequest]:
         actions=actions,
         deny_note=text("deny_note"),
         link_window_ends_at=parse_api_datetime(data.get("link_window_ends_at")),
+        expired_reason=text("expired_reason"),
+        state_changed_at=parse_api_datetime(data.get("state_changed_at")),
     )
 
 
@@ -319,7 +332,12 @@ def status_message(record: ExportRequest) -> str:
             f"{reviewer_note_text(record.deny_note)}"
         )
     if state == "expired":
-        if record.reviewed_at:
+        link_window = (
+            record.expired_reason == "link_window"
+            if record.expired_reason in ("unreviewed", "link_window")
+            else bool(record.reviewed_at)
+        )
+        if link_window:
             # Released, and the time to get links for it ended.
             return (
                 "The time to get download links for this released file has ended. "
@@ -340,6 +358,8 @@ def status_message(record: ExportRequest) -> str:
                 "The file could not be checked or copied for review. Request the "
                 "download again."
             )
+        if record.error == "check_did_not_finish":
+            return "The check of this file did not finish. Request the download again."
         if record.error == "copy_not_completed":
             return (
                 "The copy for review did not finish in time. Request the download "

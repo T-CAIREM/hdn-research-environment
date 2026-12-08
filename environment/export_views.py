@@ -112,7 +112,12 @@ def export_review_queue(request):
     try:
         page = export_requests.list_reviews(request.user, state, cursor)
     except ExportRequestFailed as failure:
-        error = str(failure)
+        error = (
+            "That page of the queue no longer exists. Start again from the first "
+            "page."
+            if failure.code == "not_found" and cursor
+            else str(failure)
+        )
     return render(
         request,
         "environment/admin/export_review_queue.html",

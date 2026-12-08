@@ -462,6 +462,7 @@ class ExportReleaseForm(forms.Form):
         label="Internal note (staff only, optional)",
         required=False,
         max_length=1000,
+        help_text="Up to 1,000 characters.",
         widget=forms.Textarea(attrs={"rows": 2, "class": "form-control"}),
     )
 
@@ -482,11 +483,13 @@ class ExportDenyForm(forms.Form):
         label="Note to the requester (shown to them, optional)",
         required=False,
         max_length=1000,
+        help_text="Up to 1,000 characters.",
         widget=forms.Textarea(attrs={"rows": 2, "class": "form-control"}),
     )
     note = forms.CharField(
         label="Internal note (staff only, optional)",
         required=False,
         max_length=1000,
+        help_text="Up to 1,000 characters.",
         widget=forms.Textarea(attrs={"rows": 2, "class": "form-control"}),
     )

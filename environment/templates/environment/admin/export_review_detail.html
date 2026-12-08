@@ -40,6 +40,7 @@
         <dt class="col-sm-3">Format</dt><dd class="col-sm-9">{{ record.format|default:"" }}</dd>
         <dt class="col-sm-3">Generation</dt><dd class="col-sm-9">{{ record.object_generation|default:"" }}</dd>
         <dt class="col-sm-3">CRC32C / MD5</dt><dd class="col-sm-9">{{ record.crc32c|default:"" }} / {{ record.md5_hash|default:"" }}</dd>
+        <dt class="col-sm-3">In this state since</dt><dd class="col-sm-9">{{ record.state_changed_at|date:"j M Y, H:i"|default:"" }}</dd>
         <dt class="col-sm-3">Requested</dt><dd class="col-sm-9">{{ record.requested_at|date:"j M Y, H:i"|default:"" }}</dd>
         <dt class="col-sm-3">Expires if not reviewed</dt><dd class="col-sm-9">{{ record.hold_expires_at|date:"j M Y, H:i"|default:"" }}</dd>
         <dt class="col-sm-3">Reviewed</dt><dd class="col-sm-9">{{ record.reviewed_at|date:"j M Y, H:i"|default:"" }} {% if record.reviewed_by %}by {{ record.reviewed_by }}{% endif %}</dd>
