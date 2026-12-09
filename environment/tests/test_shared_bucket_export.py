@@ -259,6 +259,8 @@ class RequestSharedBucketExportTestCase(TestCase):
             ("content_refused", 422),
             ("too_large", 413),
             ("not_checkable", 422),
+            # Only ever stored on a record, but worded like the rest.
+            ("validator_failed", 422),
             ("quota_exceeded", 429),
             ("validation_failures_exceeded", 429),
             ("too_many_pending", 429),
@@ -557,6 +559,16 @@ class ExportViewsTestCase(TestCase):
             self.assertIn("Exports are busy right now", response.json()["message"])
 
     @patch("environment.services.request_shared_bucket_export")
+    def test_json_view_refuses_a_body_that_is_not_a_json_object(self, mock_export):
+        for body in ("not json at all", "[1, 2]", '"m.pt"', ""):
+            response = self.client.post(
+                self.json_url, data=body, content_type="application/json"
+            )
+            self.assertEqual(response.status_code, 400, body)
+            self.assertEqual(response.json()["error"], "not_found")
+        mock_export.assert_not_called()
+
+    @patch("environment.services.request_shared_bucket_export")
     def test_json_view_exports_as_session_user(self, mock_export):
         mock_export.return_value = ExportLink(
             signed_url="https://storage.example/copy", filename="m.pt"
@@ -688,6 +700,55 @@ class FileManagerPageTestCase(TestCase):
         self.assertIn("export-file-button", content)
         self.assertIn('id="upload-files-button"', content)
         self.assertIn("download-help", content)
+
+    @patch("environment.api.list_export_requests")
+    @patch("environment.services.get_owned_shares_of_bucket")
+    @patch("environment.services.get_shared_bucket_content")
+    @patch("environment.services.get_shared_workspaces_list")
+    def test_the_bucket_pages_make_no_export_call_when_download_is_off(
+        self, mock_shared_workspaces, mock_content, mock_shares, mock_requests
+    ):
+        """A page that is not about downloads refreshes the download
+        notifications only where download is switched on."""
+        mock_content.return_value = listing()
+        mock_shares.return_value = []
+        owner_url = reverse(
+            "manage_shared_bucket",
+            kwargs={
+                "shared_workspace_name": "sharing-workspace",
+                "shared_bucket_name": BUCKET,
+            },
+        )
+        for enabled in (False, True):
+            cache.clear()
+            cache.set(
+                EXPORT_SETTINGS_CACHE_KEY,
+                ExportSettings(
+                    enabled=enabled,
+                    allowed_extensions=[".pt", ".rds"],
+                    max_bytes=5 * 1024**3,
+                ),
+                60,
+            )
+            mock_requests.reset_mock()
+            mock_requests.return_value = api_response(200, {"exports": []})
+            with patch("environment.api.get_export_settings") as settings_call:
+                mock_shared_workspaces.return_value = make_shared_workspaces(
+                    is_owner=False, is_admin=False
+                )
+                self.assertEqual(self.client.get(self.url).status_code, 200)
+                mock_shared_workspaces.return_value = make_shared_workspaces(
+                    is_owner=True
+                )
+                self.assertEqual(self.client.get(owner_url).status_code, 200)
+            # The settings came from the cache, so with download off the two
+            # pages made no export call of any kind.
+            settings_call.assert_not_called()
+            if enabled:
+                # Switched on: one call for both views (throttled per user).
+                self.assertEqual(mock_requests.call_count, 1)
+            else:
+                mock_requests.assert_not_called()
 
     @patch("environment.services.get_shared_bucket")
     @patch("environment.services.get_shared_bucket_content")

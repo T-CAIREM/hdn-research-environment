@@ -27,6 +27,10 @@ from environment.forms import ExportDenyForm, ExportReleaseForm
 
 REVIEW_PERMISSION = "environment.review_model_exports"
 
+# Said of a state the portal has no words for, in place of the API's own
+# string: the messages framework renders a message as it came.
+DECIDED_LABEL = "already decided"
+
 
 # Requester -----------------------------------------------------------------
 
@@ -156,8 +160,10 @@ def export_review_detail(request, export_id):
     try:
         record = export_requests.get_review(request.user, export_id)
     except ExportRequestFailed as failure:
-        if failure.status == 404:
+        if failure.code == "not_found":
             raise Http404()
+        # Anything else, an API without the export routes included, degrades
+        # with a message, as the queue and the requester's pages do.
         return render(
             request,
             "environment/admin/export_review_detail.html",
@@ -179,11 +185,10 @@ def export_review_detail(request, export_id):
 
 def _review_failure(request, failure: ExportRequestFailed, export_id) -> None:
     """Show why a review action was not done. When another reviewer already
-    decided, say who and when."""
+    decided, say when; the request page names the reviewer."""
     if failure.code == "not_pending":
         state = failure.extra.get("state")
         decided_at = parse_api_datetime(failure.extra.get("decided_at"))
-        reviewed_by = failure.extra.get("reviewed_by")
         if not isinstance(state, str):
             # An answer without the decision: read the record.
             try:
@@ -191,22 +196,16 @@ def _review_failure(request, failure: ExportRequestFailed, export_id) -> None:
             except ExportRequestFailed:
                 messages.error(request, "This request has already been decided.")
                 return
-            state, decided_at, reviewed_by = (
-                record.state,
-                record.reviewed_at,
-                record.reviewed_by,
-            )
+            state, decided_at = record.state, record.reviewed_at
         when = (
             date_format(localtime(decided_at), "j F Y, H:i")
             if decided_at
             else "an unknown time"
         )
-        who = reviewed_by if isinstance(reviewed_by, str) and reviewed_by else None
         messages.error(
             request,
             "This request is no longer waiting for release: "
-            f"{export_requests.STATE_LABELS.get(state, state)}"
-            f"{f' by {who}' if who else ''} on {when}.",
+            f"{export_requests.STATE_LABELS.get(state) or DECIDED_LABEL} on {when}.",
         )
         return
     if failure.code == "not_inspectable":

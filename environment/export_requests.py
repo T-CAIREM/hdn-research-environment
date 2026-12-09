@@ -35,12 +35,13 @@ from environment.services import (
     EXPORT_REFUSAL_CODES,
     date_format,
     deny_reason_message,
+    export_code_guidance,
     export_guidance,
     export_link_from,
-    export_reason_message,
     export_refusal_message,
     format_byte_size,
     format_duration,
+    get_export_settings,
     localtime,
     parse_api_datetime,
     reviewer_note_text,
@@ -105,6 +106,7 @@ REFUSED_LABELS = {
         "Not accepted: too many files could not be checked recently"
     ),
     "not_checkable": "Could not be checked",
+    "validator_failed": "Could not be checked",
     "check_did_not_finish": "Could not be checked",
     "export_busy": "Not available right now",
     "export_unavailable": "Not available right now",
@@ -307,7 +309,9 @@ def _send(call, messages: dict):
     try:
         response = call()
     except (requests.exceptions.RequestException, ValueError) as error:
-        logger.warning("Export request call failed", exc_info=True)
+        # The class only: these messages carry the request URL, and the GET
+        # routes take the acting person's address as a query parameter.
+        logger.warning("Export request call failed: %s", type(error).__name__)
         raise ExportRequestFailed(
             "export_unavailable", messages["export_unavailable"], 503
         ) from error
@@ -382,7 +386,6 @@ def _record(data) -> Optional[ExportRequest]:
         reviewed_at=parse_api_datetime(data.get("reviewed_at")),
         deny_reason=text("deny_reason"),
         error=text("error"),
-        reason=text("reason"),
         user_email=text("user_email"),
         workspace_project_number=(
             str(data["workspace_project_number"])
@@ -475,7 +478,7 @@ def status_message(record: ExportRequest) -> str:
                 "The copy for review did not finish in time. Request the download "
                 "again."
             )
-        return export_reason_message(record.reason) or (
+        return (
             export_refusal_message(record.error)
             if record.error in EXPORT_REFUSAL_CODES
             else "The request was not completed."
@@ -525,9 +528,7 @@ def status_payload(record: ExportRequest) -> dict:
         "done": record.state != "checking",
     }
     if record.state == "refused":
-        guidance = export_guidance(record.reason, record.object_name or record.filename)
-        if record.reason:
-            payload["reason"] = record.reason
+        guidance = request_guidance(record)
         if guidance:
             payload["guidance"] = guidance
     return payload
@@ -597,13 +598,14 @@ def _unchecked_text(item) -> Optional[str]:
 def request_guidance(record: ExportRequest) -> Optional[str]:
     """Which extra help to show with a request's outcome, if any.
 
-    A refused file is named by the check's reason. A file a reviewer did not
-    release because it contains data gets the same help: with the checks
-    advisory, that decision takes the place of the refusal.
+    A file the checks refused on its content is chosen by the refusal code,
+    which is all a record carries. A file a reviewer did not release because
+    it contains data gets the same help: with the checks advisory, that
+    decision takes the place of the refusal.
     """
     name = record.object_name or record.filename
     if record.state == "refused":
-        return export_guidance(record.reason, name)
+        return export_code_guidance(record.error, name)
     if record.state == "denied" and record.deny_reason == "contains_data":
         return export_guidance("keeps_training_data", name)
     return None
@@ -993,5 +995,19 @@ def notify_decisions(user, records: Optional[list] = None) -> None:
             ):
                 continue
             _notify_once(user, record, url)
-    except Exception:
-        logger.warning("Export decision notifications not refreshed", exc_info=True)
+    except Exception as error:
+        # The class only: the failure can carry a call that names the user.
+        logger.warning(
+            "Export decision notifications not refreshed: %s", type(error).__name__
+        )
+
+
+def notify_decisions_if_enabled(user) -> None:
+    """notify_decisions on a page that is not about downloads at all.
+
+    Only where download is switched on: the settings are cached and fail
+    closed, so a site with download off makes no export call from these
+    pages.
+    """
+    if get_export_settings().enabled:
+        notify_decisions(user)

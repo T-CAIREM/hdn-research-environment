@@ -290,8 +290,10 @@ class ExportRequest:
     hold_expires_at: Optional[datetime] = None
     reviewed_at: Optional[datetime] = None
     deny_reason: Optional[str] = None
+    # Why the request was refused, by the API's code. The record views carry
+    # this code and not the check's own finding; the finding reaches the portal
+    # only on the answer to the request itself (ExportRefusal.reason).
     error: Optional[str] = None
-    reason: Optional[str] = None
     user_email: Optional[str] = None
     workspace_project_number: Optional[str] = None
     crc32c: Optional[str] = None

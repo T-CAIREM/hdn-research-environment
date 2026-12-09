@@ -211,7 +211,7 @@ FOREIGN = "foreign-"
 # The only service and API functions a route without a target may use: they
 # act on the signed-in user's own account and lists, or read the catalogue.
 NO_TARGET_SERVICES = {
-    "notify_decisions",
+    "notify_decisions_if_enabled",
     "check_collaborator_project_access",
     "create_cloud_identity",
     "create_shared_workspace",

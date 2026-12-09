@@ -46,7 +46,46 @@ def api_answer(status_code, body):
     return response
 
 
+# Every key the API's record views send: the requester's view and the fields
+# the staff view adds to it. A fixture that could carry another key would make
+# a page the API cannot feed look as if it worked.
+RECORD_KEYS = frozenset(
+    {
+        "export_id",
+        "state",
+        "filename",
+        "bucket_name",
+        "object_name",
+        "size",
+        "format",
+        "requested_at",
+        "hold_expires_at",
+        "reviewed_at",
+        "link_window_ends_at",
+        "deny_reason",
+        "deny_note",
+        "expired_reason",
+        "error",
+        "user_email",
+        "workspace_project_number",
+        "object_generation",
+        "crc32c",
+        "md5_hash",
+        "check",
+        "check_summary",
+        "history",
+        "reviewed_by",
+        "review_note",
+        "state_changed_at",
+        "actions",
+    }
+)
+
+
 def record(state="pending_release", **extra):
+    unknown = sorted(set(extra) - RECORD_KEYS)
+    if unknown:
+        raise AssertionError(f"the API's record views send no {unknown}")
     data = {
         "export_id": EXPORT_ID,
         "state": state,
@@ -193,25 +232,22 @@ class RequesterPagesTestCase(TestCase):
                     deny_reason="not_a_model",
                     reviewed_at="2026-12-09T10:00:00Z",
                 ),
-                record(
-                    "refused",
-                    error="content_refused",
-                    reason="keeps_training_data",
-                    object_name="fit.rds",
-                ),
-                record(
-                    "refused",
-                    error="content_refused",
-                    reason="keeps_training_data",
-                    object_name="fit.pkl",
-                ),
+                # A record carries the refusal code, never the check's own
+                # finding: the page has to read the code.
+                record("refused", error="content_refused", object_name="fit.rds"),
+                record("refused", error="content_refused", object_name="fit.pkl"),
             ]
         )
         content = response.content.decode()
         self.assertIn("Waiting for release by staff", content)
         self.assertIn("Expires 22 Dec 2026 if not reviewed", content)
         self.assertIn("Reason: the file is not a model", content)
-        self.assertIn("This model file contains its training data.", content)
+        self.assertEqual(content.count("Refused by the checks"), 2)
+        self.assertIn(
+            "This file looks like data rather than a trained model, so it cannot "
+            "be downloaded.",
+            content,
+        )
         # The R guidance only for the .rds file.
         self.assertEqual(content.count("How to remove the data from an R model"), 1)
         link = reverse("shared_bucket_export_link", kwargs={"export_id": EXPORT_ID})
@@ -398,6 +434,43 @@ class NotificationsTestCase(TestCase):
         ):
             export_requests.notify_decisions(self.user)
 
+    @skipIf(
+        not settings.ENABLE_CLOUD_RESEARCH_ENVIRONMENTS,
+        "Research environments are disabled",
+    )
+    def test_the_environments_page_makes_no_export_call_when_download_is_off(self):
+        self.client.force_login(self.user)
+        for enabled, calls in ((False, 0), (True, 1)):
+            cache.clear()
+            cache.set(
+                EXPORT_SETTINGS_CACHE_KEY,
+                ExportSettings(
+                    enabled=enabled, allowed_extensions=[".pt"], max_bytes=10
+                ),
+                60,
+            )
+            with patch(
+                "environment.services.get_workspaces_list", return_value=[]
+            ), patch(
+                "environment.services.get_billing_accounts_list", return_value=[]
+            ), patch(
+                "environment.services.get_shared_workspaces_list", return_value=[]
+            ), patch(
+                "environment.services.get_running_workflows", return_value=[]
+            ), patch(
+                "environment.api.get_export_settings"
+            ) as settings_call, patch(
+                "environment.api.list_export_requests",
+                return_value=api_answer(200, {"exports": [record("released")]}),
+            ) as listing:
+                response = self.client.get(reverse("research_environments"))
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(listing.call_count, calls, enabled)
+            # The settings came from the cache, so with download off the page
+            # made no export call of any kind.
+            settings_call.assert_not_called()
+        cache.delete(EXPORT_SETTINGS_CACHE_KEY)
+
 
 @skipIf(
     not settings.ENABLE_CLOUD_RESEARCH_ENVIRONMENTS,
@@ -490,6 +563,25 @@ class StaffReviewTestCase(TestCase):
             response = self.client.get(reverse("export_review_queue"))
         self.assertContains(response, "not on the workbench API")
 
+    def test_an_api_without_the_export_routes_degrades_every_staff_page(self):
+        """A 404 with no refusal code of its own is an API that has no export
+        routes: the request page says so, as the queue already does. A request
+        the API really does not have is still a 404."""
+        no_routes = api_answer(404, "<html>Not Found</html>")
+        detail = reverse("export_review_detail", kwargs={"export_id": EXPORT_ID})
+        with patch("environment.api.list_export_reviews", return_value=no_routes):
+            queue = self.client.get(reverse("export_review_queue"))
+        with patch("environment.api.get_export_review", return_value=no_routes):
+            response = self.client.get(detail)
+        for page in (queue, response):
+            self.assertEqual(page.status_code, 200)
+            self.assertContains(page, "not available right now")
+        with patch(
+            "environment.api.get_export_review",
+            return_value=api_answer(404, {"error": "not_found"}),
+        ):
+            self.assertEqual(self.client.get(detail).status_code, 404)
+
     def test_detail(self):
         with patch(
             "environment.api.get_export_review",
@@ -566,10 +658,27 @@ class StaffReviewTestCase(TestCase):
             response = self.post("export_review_release")
         reread.assert_not_called()
         (message,) = [text for text in shown(response) if "no longer waiting" in text]
-        self.assertIn(
-            "no longer waiting for release: Not released by other.reviewer", message
-        )
+        self.assertIn("no longer waiting for release: Not released on", message)
         self.assertIn("8 December 2026", message)
+        # Messages are rendered as they come in the host portal, so nothing
+        # the API wrote goes into one: the request page names the reviewer.
+        self.assertNotIn("other.reviewer", message)
+        # A state this portal has no words for is not quoted either.
+        with patch(
+            "environment.api.release_export",
+            return_value=api_answer(
+                409,
+                {
+                    "error": "not_pending",
+                    "state": "<something new>",
+                    "decided_at": "2026-12-08T12:30:00Z",
+                },
+            ),
+        ):
+            response = self.post("export_review_release")
+        message = [text for text in shown(response) if "no longer waiting" in text][-1]
+        self.assertIn("no longer waiting for release: already decided on", message)
+        self.assertNotIn("something new", message)
         # An answer without them: the record is read.
         with patch(
             "environment.api.release_export",
@@ -1487,18 +1596,22 @@ class ExportStatusRouteTestCase(TestCase):
             data = self.status(api_answer(200, body))[0].json()
             self.assertTrue(data["done"])
             self.assertTrue(data["message"].startswith(expected), data["message"])
+        # The refusal code is all the record carries, so the R help and the
+        # wording are chosen from it.
         data = self.status(
             api_answer(
-                200,
-                record(
-                    "refused",
-                    error="content_refused",
-                    reason="keeps_training_data",
-                    object_name="fit.rds",
-                ),
+                200, record("refused", error="content_refused", object_name="fit.rds")
             )
         )[0].json()
         self.assertEqual(data["guidance"], "r_training_data")
+        self.assertEqual(data["state_label"], "Refused by the checks")
+        self.assertIn("looks like data rather than a trained model", data["message"])
+        data = self.status(
+            api_answer(
+                200, record("refused", error="content_refused", object_name="fit.pkl")
+            )
+        )[0].json()
+        self.assertNotIn("guidance", data)
 
     def test_not_found_stops_and_unavailable_does_not(self):
         response = self.status(api_answer(404, {"error": "not_found"}))[0]
@@ -1698,9 +1811,7 @@ class RequesterOutcomesTestCase(TestCase):
         ExportRequestNotice.objects.create(
             user=self.user, export_id=EXPORT_ID, state="checking"
         )
-        answer = api_answer(
-            200, record("refused", error="check_did_not_finish", reason=None)
-        )
+        answer = api_answer(200, record("refused", error="check_did_not_finish"))
         with patch("environment.api.get_export_request", return_value=answer):
             data = self.client.get(
                 reverse("shared_bucket_export_status", kwargs={"export_id": EXPORT_ID})
@@ -1755,6 +1866,9 @@ class RefusalCausesTestCase(TestCase):
             "too_many_pending": "Not accepted: you already have the most requests waiting",
             "quota_exceeded": "Not accepted: download limit reached",
             "not_checkable": "Could not be checked",
+            # Stored on the record in place of the not_checkable the requester
+            # was answered with, so it only ever arrives this way.
+            "validator_failed": "Could not be checked",
             "check_did_not_finish": "Could not be checked",
             "export_unavailable": "Not available right now",
             "copy_not_completed": "Copy for review did not finish",
@@ -1769,10 +1883,24 @@ class RefusalCausesTestCase(TestCase):
             export_requests._record(self.refused("something_new", 1))
         )
         self.assertEqual(message, "The request was not completed.")
+        message = export_requests.status_message(
+            export_requests._record(self.refused("validator_failed", 1))
+        )
+        self.assertIn("could not be checked for export", message)
+
+    def test_a_record_cannot_carry_what_the_api_does_not_send(self):
+        # The check's finding reaches the portal on the answer to the request,
+        # never on a record, so neither the fixture nor a record has it.
+        with self.assertRaises(AssertionError):
+            self.refused("content_refused", 1, reason="keeps_training_data")
+        built = export_requests._record(
+            dict(self.refused("content_refused", 1), reason="keeps_training_data")
+        )
+        self.assertFalse(hasattr(built, "reason"))
 
     def test_limit_refusals_are_counted_not_listed(self):
         records = [self.refused("too_many_pending", n) for n in range(1, 36)] + [
-            self.refused("content_refused", 40, reason="data_not_model"),
+            self.refused("content_refused", 40),
             record("pending_release"),
         ]
         with patch(

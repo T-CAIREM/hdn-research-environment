@@ -721,7 +721,13 @@ def get_shared_bucket_content(request, bucket_name):
 @cloud_identity_required
 @session_user_only
 def export_shared_bucket_file(request, bucket_name):
-    data = json.loads(request.body)
+    try:
+        data = json.loads(request.body)
+    except (TypeError, ValueError):
+        data = None
+    # A body that is not a JSON object names no file: answered as such below,
+    # not with a server error.
+    data = data if isinstance(data, dict) else {}
     full_path, generation = services.parse_export_request(
         data.get("full_path"), data.get("generation")
     )

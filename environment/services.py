@@ -2097,7 +2097,11 @@ def get_shared_bucket(bucket_name: str, user: User):
 # The workbench API checks, copies and logs every download; the portal only
 # asks for it, the way it asks for a signed upload link, and shows the result.
 
-# Refusal codes the API returns, in the order a user is most likely to meet them.
+# Refusal codes the portal has words for, in the order a user is most likely
+# to meet them. All but `validator_failed` are codes the API answers a request
+# with; `validator_failed` it only stores on the record, in place of the
+# `not_checkable` the requester was answered with, so it reaches the portal on
+# a record and not on an answer.
 EXPORT_REFUSAL_CODES = (
     "not_authorized",
     "not_a_shared_bucket",
@@ -2107,6 +2111,7 @@ EXPORT_REFUSAL_CODES = (
     "content_refused",
     "too_large",
     "not_checkable",
+    "validator_failed",
     "quota_exceeded",
     "validation_failures_exceeded",
     "too_many_pending",
@@ -2127,6 +2132,9 @@ EXPORT_FILE_REFUSAL_CODES = (
     "not_authorized",
     "not_a_shared_bucket",
 )
+# Refusals the checks made about the file's content: they read the file and
+# refused what is in it.
+EXPORT_CONTENT_REFUSAL_CODES = ("content_refused",)
 # Not accepted because of a limit; the same request can work later.
 EXPORT_LIMIT_CODES = (
     "too_many_pending",
@@ -2324,6 +2332,18 @@ def export_guidance(reason, filename) -> Optional[str]:
     return None
 
 
+def export_code_guidance(code, filename) -> Optional[str]:
+    """Which extra help to show for a refusal known only by its code.
+
+    A request record carries the refusal code, not the check's finding, so an
+    R model file the checks refused on its content is shown the help for
+    removing the data: that is what a refused `.rds` almost always carries.
+    """
+    if code in EXPORT_CONTENT_REFUSAL_CODES:
+        return export_guidance("keeps_training_data", filename)
+    return None
+
+
 def export_refusal_message(
     code: str,
     export_settings: Optional[ExportSettings] = None,
@@ -2371,6 +2391,11 @@ def export_refusal_message(
         return (
             "This file could not be checked for export; contact support if it is "
             "a model you need."
+        )
+    if code == "validator_failed":
+        return (
+            "The check of this file did not finish, so it could not be checked "
+            "for export. Request the download again."
         )
     if code == "too_large":
         return f"The file is larger than the download limit of {max_size} per file."
