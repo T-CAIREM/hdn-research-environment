@@ -1,7 +1,8 @@
 {% comment %}
   Researcher-facing help for taking a trained model out of the platform.
-  Expects export_enabled, export_formats and export_max_size in the context
-  (services.export_help_context).
+  Expects export_enabled, export_formats, export_max_size,
+  export_link_lifetime and export_held in the context
+  (services.export_help_context), as the workbench API reports them.
 {% endcomment %}
 <div id="download-help" class="alert alert-info mt-2" role="note">
   {% if export_enabled %}
@@ -11,27 +12,28 @@
     </p>
     <p class="mb-1">
       Accepted formats: {{ export_formats }}. Up to {{ export_max_size }} per file.
+      {% if export_held %}Every file of an accepted type is held for a staff reviewer, who decides whether it may leave the platform; a download link is issued only once it is released.{% endif %}
     </p>
-    <details>
+    <p class="mb-2">
+      <a href="{% url 'shared_bucket_export_requests' %}">Your download requests</a>
+    </p>
+    <details class="mb-0">
       <summary>What happens when I download, and why might a download be refused?</summary>
       <ul class="mb-0 mt-1">
-        <li>Each file is checked before the download starts: its type must be one of the accepted formats, its content must match that type, and it must be within the size limit. Pickle, joblib and R object files that look like data tables rather than a model are refused.</li>
+        <li>Each file is checked before the download starts: its type must be one of the accepted formats and it must be within the size limit.</li>
         <li>The platform keeps a copy of every downloaded file and records who downloaded it, when, and from which bucket.</li>
         <li>Downloading data (datasets, extracts or data derived from them) is not permitted, in any format. Downloads are reviewed.</li>
+        <li>Save the model without its training data: a fitted R model keeps its data unless you remove it, and a pickle or joblib file holds whatever the saved object holds.</li>
         <li>There is a limit on how much each person can download in a day. If you reach it, try again later.</li>
-        <li>The download link is valid for a short time. If it expires, select <em>Download</em> again.</li>
+        {% if export_held %}
+          <li>A file of an accepted type is copied for review (a large file can take a few hours) and then waits for a staff member to release it. You can leave the page meanwhile; <a href="{% url 'shared_bucket_export_requests' %}">your download requests</a> show where each request is, and you are told in your portal notifications when it is released or not released.</li>
+          <li>The reviewer looks at what the file contains and decides; a file that holds data is not released.</li>
+          <li>Once a request is released, get its download link from your download requests{% if export_link_lifetime %}; the link is valid for {{ export_link_lifetime }}{% endif %}. The file comes straight from storage, and a broken download can be resumed while the link is valid. After that, get a new link.</li>
+        {% else %}
+          <li>The download link is valid for {{ export_link_lifetime|default:"a short time" }}. If it expires, select <em>Download</em> again.</li>
+        {% endif %}
         <li>If a download is refused, the message gives the reason and a reference you can quote to support.</li>
       </ul>
-    </details>
-    <details id="download-help-r-models">
-      <summary>R models</summary>
-      <p class="mb-1 mt-1">
-        Fitted R models commonly keep their training data and are then refused. Remove it before saving, for example:
-      </p>
-<pre class="mb-0"><code>fit$model &lt;- NULL; fit$data &lt;- NULL; fit$y &lt;- NULL
-fit$residuals &lt;- NULL; fit$fitted.values &lt;- NULL; fit$effects &lt;- NULL; fit$qr$qr &lt;- NULL
-saveRDS(fit, "model.rds")
-# or: fit &lt;- butcher::butcher(fit)</code></pre>
     </details>
   {% else %}
     <p class="mb-0">Downloading files from shared buckets is not available right now.</p>

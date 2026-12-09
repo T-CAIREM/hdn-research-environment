@@ -1,0 +1,122 @@
+{% extends "console/base_console.html" %}
+
+{% block title %}Model export review{% endblock %}
+
+{% block local_css %}
+<style>
+  #export-review-queue td, #export-review-queue th { vertical-align: top; }
+  /* .sr-only is positioned absolutely: give it a containing block here, or it
+     escapes the scrolling box and widens the page again. */
+  #export-review-queue th { position: relative; }
+  /* Bootstrap 4.1 has no word-break utility, and the console card is narrower
+     than the page (942 px at 1512, 646 px at 1024): without these the long
+     object path, the requester's address and the longest check label force
+     the table wider than the card. Every cap below is chosen so that the six
+     columns together stay inside 942 px with the worst-case labels. */
+  #export-review-queue .export-name { display: block; max-width: 13rem; overflow-wrap: break-word; word-break: break-word; }
+  #export-review-queue .export-path { display: block; max-width: 13rem; }
+  #export-review-queue .export-requester { display: inline-block; min-width: 9rem; max-width: 15rem; overflow-wrap: break-word; word-break: break-word; }
+  /* The longest label ("Content does not match the type") wraps rather than
+     widening the column. */
+  #export-review-queue .export-check .badge { white-space: normal; text-align: left; max-width: 8.5rem; }
+  /* The theme paints every badge's text white, which on the amber badge is
+     all but unreadable; put Bootstrap's own dark text back, here only. */
+  #export-review-queue .badge-warning { color: #212529; }
+  #export-review-queue .export-state { min-width: 10rem; max-width: 12rem; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="card mb-3">
+  <div class="card-header">Model export review</div>
+  <div class="card-body">
+    <form method="get" class="form-inline mb-3">
+      <label for="export-review-state" class="mr-2 mb-0">Show</label>
+      <select id="export-review-state" name="state" class="form-control form-control-sm mr-2">
+        {% for value, label in states %}
+          <option value="{{ value }}"{% if value == state %} selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+      <button type="submit" class="btn btn-sm btn-secondary">Show</button>
+    </form>
+    {% if total is not None and not error %}
+      <p id="export-review-total" class="text-muted">
+        {{ total }} request{{ total|pluralize }} in this state{% if requests %}; showing {{ requests|length }} on this page{% endif %}.
+      </p>
+    {% endif %}
+    {% if error %}
+      <div class="alert alert-danger" role="alert">{{ error }}</div>
+    {% elif not requests %}
+      <p class="text-muted" id="no-export-reviews">No requests in this state.</p>
+    {% else %}
+      <div class="table-responsive">
+        <table class="table table-sm" id="export-review-queue">
+          <thead>
+            <tr>
+              <th scope="col">File</th>
+              <th scope="col">Requester</th>
+              <th scope="col">Size</th>
+              <th scope="col">Check</th>
+              <th scope="col">State</th>
+              <th scope="col"><span class="sr-only">Review</span></th>
+            </tr>
+          </thead>
+          <tbody>
+          {% for item in requests %}
+            <tr>
+              <td>
+                {# The name is the way into the request: the button at the far right can be scrolled out of sight, this cannot. #}
+                <a class="export-name font-weight-bold" href="{% url 'export_review_detail' export_id=item.record.export_id %}">{{ item.record.filename|default:item.record.object_name }}</a>
+                <small class="text-muted text-truncate export-path" title="{{ item.record.bucket_name }}/{{ item.record.object_name }}">{{ item.record.bucket_name }}/{{ item.record.object_name }}</small>
+              </td>
+              <td>
+                <span class="export-requester">{{ item.record.user_email }}</span>
+                {% if item.record.workspace_project_number %}
+                  <small class="text-muted d-block">Workspace {{ item.record.workspace_project_number }}</small>
+                {% endif %}
+              </td>
+              <td class="text-nowrap">
+                {{ item.size_text }}
+                {% if item.record.format %}<small class="text-muted d-block">{{ item.record.format }}</small>{% endif %}
+              </td>
+              <td class="export-check">
+                {% with check=item.check %}
+                  {% if check.label %}<div><span class="badge {{ check.badge }}">{{ check.label }}</span></div>{% endif %}
+                  {% if check.runs_code_on_load %}<div><span class="badge badge-danger">Runs code on load</span></div>{% endif %}
+                {% endwith %}
+                {% if item.coverage.partial %}
+                  <div><span class="badge badge-warning">Partly checked</span></div>
+                {% elif item.coverage.fully_checked %}
+                  <div><span class="badge badge-success">Checked in full</span></div>
+                {% elif not item.coverage.known %}
+                  <div><span class="badge badge-secondary">Coverage not reported</span></div>
+                {% endif %}
+              </td>
+              <td class="export-state">
+                {{ item.state_label }}
+                {% if item.record.state_changed_at %}
+                  <small class="text-muted d-block">{% if state == "pending_release" %}Waiting since{% else %}In this state since{% endif %} {{ item.record.state_changed_at|date:"j M Y, H:i" }}</small>
+                  <small class="text-muted d-block">{{ item.record.state_changed_at|timesince }} ago</small>
+                {% endif %}
+                {% if item.record.hold_expires_at %}
+                  <small class="text-muted d-block">Expires {{ item.record.hold_expires_at|date:"j M Y" }}</small>
+                {% endif %}
+              </td>
+              <td class="text-right"><a class="btn btn-sm btn-primary text-nowrap" href="{% url 'export_review_detail' export_id=item.record.export_id %}">Review</a></td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <p class="text-muted small mt-2 mb-0">
+        The file name opens the request. Its full path is in the tooltip; when the file was asked for, how much of it
+        the automatic checks read, and the requester's 30-day history, are on the request page.
+      </p>
+    {% endif %}
+    <nav aria-label="Pages" class="mt-3">
+      {% if paged %}<a class="btn btn-sm btn-secondary" href="{% url 'export_review_queue' %}?state={{ state|urlencode }}">First page</a>{% endif %}
+      {% if next_cursor %}<a class="btn btn-sm btn-secondary" id="export-review-next" href="{% url 'export_review_queue' %}?state={{ state|urlencode }}&amp;cursor={{ next_cursor|urlencode }}">Next page</a>{% endif %}
+    </nav>
+  </div>
+</div>
+{% endblock %}

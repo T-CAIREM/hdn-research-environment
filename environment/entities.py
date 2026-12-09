@@ -1,3 +1,4 @@
+from datetime import datetime
 from dataclasses import dataclass
 from enum import Enum
 from typing import Iterable, List, Optional, Union
@@ -226,6 +227,9 @@ class ExportSettings:
     allowed_extensions: List[str]
     max_bytes: int
     link_expiry_seconds: Optional[int] = None
+    # "hold_all" (every export waits for staff release) or "auto"; None when
+    # the API does not say. The portal follows each answer, not this value.
+    release_mode: Optional[str] = None
 
 
 @dataclass
@@ -236,6 +240,9 @@ class ExportLink:
     size: Optional[int] = None
     format: Optional[str] = None
     expires_in: Optional[int] = None
+    expires_at: Optional[datetime] = None
+    crc32c: Optional[str] = None
+    md5_hash: Optional[str] = None
 
 
 @dataclass
@@ -245,6 +252,70 @@ class ExportRefusal:
     export_id: Optional[str] = None
     retry_after_seconds: Optional[int] = None
     status: int = 400
+    # The check's reason for a refused file (closed list from the API).
+    reason: Optional[str] = None
+    # Extra help to show with the message, e.g. "r_training_data".
+    guidance: Optional[str] = None
+
+
+@dataclass
+class ExportHeld:
+    """An export request for a file of an accepted type that is being copied
+    for review, waits for staff release, or has been released; it carries no
+    link."""
+
+    export_id: str
+    state: str  # "checking", "pending_release" or "released"
+    filename: str
+    size: Optional[int] = None
+    format: Optional[str] = None
+    hold_expires_at: Optional[datetime] = None
+    # Released: links can be obtained until then.
+    link_window_ends_at: Optional[datetime] = None
+
+
+@dataclass
+class ExportRequest:
+    """An export request record as the API reports it (requester view; the
+    staff fields are filled for the staff view)."""
+
+    export_id: str
+    state: str
+    filename: str = ""
+    bucket_name: str = ""
+    object_name: str = ""
+    size: Optional[int] = None
+    format: Optional[str] = None
+    requested_at: Optional[datetime] = None
+    hold_expires_at: Optional[datetime] = None
+    reviewed_at: Optional[datetime] = None
+    deny_reason: Optional[str] = None
+    # Why the request was refused, by the API's code. The record views carry
+    # this code and not the check's own finding; the finding reaches the portal
+    # only on the answer to the request itself (ExportRefusal.reason).
+    error: Optional[str] = None
+    user_email: Optional[str] = None
+    workspace_project_number: Optional[str] = None
+    crc32c: Optional[str] = None
+    md5_hash: Optional[str] = None
+    object_generation: Optional[int] = None
+    check_summary: Optional[dict] = None
+    # What the API's content check said about the file (staff view only, and
+    # only from an API that reports it): mode, finding, message, detail and
+    # whether the format runs code when the file is opened.
+    check: Optional[dict] = None
+    history: Optional[dict] = None
+    reviewed_by: Optional[str] = None
+    review_note: Optional[str] = None
+    actions: Optional[list] = None
+    # The reviewer's note to the requester (review_note stays with staff).
+    deny_note: Optional[str] = None
+    link_window_ends_at: Optional[datetime] = None
+    # expired: "unreviewed" (nobody reviewed it in time) or "link_window"
+    # (released; the time to obtain links ended).
+    expired_reason: Optional[str] = None
+    # When the request entered its state (staff views); the queue's order.
+    state_changed_at: Optional[datetime] = None
 
 
 @dataclass

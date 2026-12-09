@@ -2,6 +2,7 @@
 
 {% block local_js_top %}
 <script src="{% static 'environment/js/bucket_files_dropzone.min.js' %}"></script>
+<script src="{% static 'environment/js/export_status.js' %}"></script>
 {% endblock %}
 
 {% block local_css %}
@@ -17,7 +18,8 @@
          data-upload-url="{% url 'generate_bucket_signed_url' bucket_name=shared_bucket_name %}"
          data-export-url="{% url 'export_shared_bucket_file' bucket_name=shared_bucket_name %}"
          data-create-directory-url="{% url 'create_shared_bucket_directory' bucket_name=shared_bucket_name %}"
-         data-delete-url="{% url 'delete_shared_bucket_content' bucket_name=shared_bucket_name %}"></div>
+         data-delete-url="{% url 'delete_shared_bucket_content' bucket_name=shared_bucket_name %}"
+         data-requests-url="{% url 'shared_bucket_export_requests' %}"></div>
     {% if can_write %}
       {% include "environment/bucket_files_form.html" %}
     {% else %}
@@ -26,7 +28,10 @@
       </p>
     {% endif %}
     {% include "environment/_shared_bucket_download_help.html" %}
-    <div id="export-message" class="alert alert-danger" role="alert" style="display: none;"></div>
+    <div id="export-message" class="alert alert-danger mt-2" role="alert" style="display: none;"></div>
+    <div id="export-guidance-r_training_data" class="alert alert-light" hidden>
+      {% include "environment/_export_r_guidance.html" %}
+    </div>
     <div id="files-panel" class="card">
       <div class="card-header">
       </div>
@@ -34,7 +39,12 @@
         <col class="files-panel-name"></col>
         <col class="files-panel-size"></col>
         <col class="files-panel-date"></col>
-        {% if export_enabled %}<col class="files-panel-download"></col>{% endif %}
+        {% comment %}
+          The theme sizes the other columns and gives the name column the rest;
+          without a width of its own this one collapses and the Download button
+          wraps one letter per line.
+        {% endcomment %}
+        {% if export_enabled %}<col class="files-panel-download" style="width: 11em;"></col>{% endif %}
         {% if can_write %}<col class="files-panel-checkbox"></col>{% endif %}
         <thead>
           <tr>
@@ -119,6 +129,11 @@
                 };
             },
             accept: (file, done) => {
+                // An empty file is refused here; the portal refuses it too.
+                if (file.size === 0) {
+                    done("Empty files cannot be uploaded.");
+                    return;
+                }
                 const config = sharedBucketFilesConfig();
                 const payload = {size: file.size, filename: config.currentDir + file.upload.filename, csrfmiddlewaretoken: csrfToken()};
 
@@ -126,8 +141,9 @@
                 .done(data => {
                   file.dynamicUploadUrl = data.signed_url;
                   done();
-                }).fail(data => {
-                  done(data.responseJSON.detail);
+                }).fail(xhr => {
+                  const answer = xhr.responseJSON || {};
+                  done(answer.detail || answer.error || "The upload could not be started. Please try again.");
                 });
             }
         };
@@ -156,6 +172,7 @@
     const $button = $(button);
     const $message = $("#export-message");
     $message.hide().text("");
+    $("[id^=export-guidance-]").prop("hidden", true);
     $button.prop("disabled", true);
     const payload = {
       full_path: $button.attr("data-full-path"),
@@ -164,28 +181,83 @@
     };
     $.post(sharedBucketFilesConfig().exportUrl, payload, null, "json")
       .done(data => {
-        window.location.href = data.signed_url;
+        if (data.signed_url) {
+          window.location.href = data.signed_url;
+          return;
+        }
+        // Being checked and copied, held for staff release, or already
+        // released: there is no link here.
+        showExportState($message, data.message || "The request was received.", true);
+        if (data.state === "checking") {
+          followExportState($message, data.status_url);
+        }
       })
       .fail(xhr => {
         const data = xhr.responseJSON || {};
         // "retry": exports are busy or the file is still being prepared; this
         // is a notice to try again, not a refusal.
+        // "notice": not accepted because of a limit; not a refused file.
         const retry = data.retry === true;
+        const notice = retry || data.notice === true;
         let text = data.message || "Download is not available right now. Please try again later.";
-        if (data.export_id && !retry) {
+        if (data.export_id && !notice) {
           text += " (Reference: " + data.export_id + ")";
         }
         $message
-          .toggleClass("alert-danger", !retry)
-          .toggleClass("alert-info", retry)
+          .toggleClass("alert-danger", !notice)
+          .toggleClass("alert-info", notice)
           .text(text)
           .show();
+        if (data.guidance === "r_training_data") {
+          $("#export-guidance-r_training_data").prop("hidden", false);
+        }
       })
       .always(() => {
         $button.prop("disabled", false);
       });
     return false;
   };
+
+  // Show a request's state with a link to the download requests page.
+  function showExportState($message, text, ok) {
+    const requestsLink = $("<a></a>")
+      .attr("href", sharedBucketFilesConfig().requestsUrl)
+      .text("Your download requests");
+    $message
+      .toggleClass("alert-danger", !ok)
+      .toggleClass("alert-info", ok)
+      .text(text + " ")
+      .append(requestsLink)
+      .show();
+  }
+
+  // While the file is checked and copied for review, ask for its state now
+  // and then (export_status.js); the requests page shows the same state.
+  function followExportState($message, statusUrl) {
+    const failedStates = ["refused", "denied", "expired"];
+    const follower = window.followExportRequest(statusUrl, {
+      onUpdate: data => {
+        if (!document.body.contains($message[0])) {
+          follower && follower.stop();
+          return;
+        }
+        showExportState($message, data.message || "", failedStates.indexOf(data.state) < 0);
+        if (data.guidance === "r_training_data") {
+          $("#export-guidance-r_training_data").prop("hidden", false);
+        }
+      },
+      onStop: (why, data) => {
+        if (!document.body.contains($message[0])) {
+          return;
+        }
+        if (why === "gone") {
+          showExportState($message, data.message || "This download request was not found.", false);
+        } else if (why === "gave_up" || why === "failed") {
+          showExportState($message, "The file is still being checked and copied. Follow it on", true);
+        }
+      },
+    });
+  }
 
   // Navigate to another file directory and reload the file panel
   // subdir is the full subdirectory

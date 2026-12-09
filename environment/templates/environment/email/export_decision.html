@@ -1,0 +1,11 @@
+{% load i18n %}{% autoescape off %}{% filter wordwrap:70 %}
+{{ message }}
+{% if get_link_by %}
+The download link must be obtained by {{ get_link_by }}.
+{% endif %}
+Your download requests:
+{{ requests_url }}
+
+{{ signature }}
+
+{% endfilter %}{% endautoescape %}

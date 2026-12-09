@@ -1,3 +1,4 @@
+import uuid
 from typing import Optional
 
 from requests import Request
@@ -343,6 +344,97 @@ def export_shared_bucket_file(
     if generation is not None:
         json["generation"] = generation
     return Request("POST", url="/sharing/bucket/export", json=json)
+
+
+def _export_id(export_id) -> str:
+    """An export id as the API's paths take it; refuses anything but a UUID so
+    no request path is built from other input."""
+    return str(uuid.UUID(str(export_id)))
+
+
+@api_request
+def list_export_requests(user_email: str) -> Request:
+    return Request(
+        "GET", url="/sharing/export/requests", params={"user_email": user_email}
+    )
+
+
+@api_request
+def get_export_request(export_id, user_email: str) -> Request:
+    return Request(
+        "GET",
+        url=f"/sharing/export/requests/{_export_id(export_id)}",
+        params={"user_email": user_email},
+    )
+
+
+@api_request
+def get_export_request_link(export_id, user_email: str) -> Request:
+    return Request(
+        "POST",
+        url=f"/sharing/export/requests/{_export_id(export_id)}/link",
+        json={"user_email": user_email},
+    )
+
+
+@api_request
+def list_export_reviews(
+    staff_email: str,
+    state: str = "pending_release",
+    limit: int = 50,
+    cursor: Optional[str] = None,
+) -> Request:
+    params = {"staff_email": staff_email, "state": state, "limit": limit}
+    if cursor:
+        params["cursor"] = cursor
+    return Request("GET", url="/sharing/export/review", params=params)
+
+
+@api_request
+def get_export_review(export_id, staff_email: str) -> Request:
+    return Request(
+        "GET",
+        url=f"/sharing/export/review/{_export_id(export_id)}",
+        params={"staff_email": staff_email},
+    )
+
+
+@api_request
+def release_export(export_id, staff_email: str, note: Optional[str] = None) -> Request:
+    json = {"staff_email": staff_email}
+    if note:
+        json["note"] = note
+    return Request(
+        "POST", url=f"/sharing/export/review/{_export_id(export_id)}/release", json=json
+    )
+
+
+@api_request
+def deny_export(
+    export_id,
+    staff_email: str,
+    deny_reason: str,
+    note: Optional[str] = None,
+    requester_note: Optional[str] = None,
+) -> Request:
+    """note stays with staff; requester_note is shown to the requester."""
+    json = {"staff_email": staff_email, "deny_reason": deny_reason}
+    if note:
+        json["note"] = note
+    if requester_note:
+        json["requester_note"] = requester_note
+    return Request(
+        "POST", url=f"/sharing/export/review/{_export_id(export_id)}/deny", json=json
+    )
+
+
+@api_request
+def inspect_export(export_id, staff_email: str) -> Request:
+    return Request(
+        "POST",
+        url=f"/sharing/export/review/{_export_id(export_id)}/inspect",
+        json={"staff_email": staff_email},
+    )
 
 
 @api_request

@@ -455,3 +455,41 @@ class UpdateWorkspaceBillingAccountForm(forms.Form):
             )
             for billing_account in billing_accounts_list
         ]
+
+
+class ExportReleaseForm(forms.Form):
+    note = forms.CharField(
+        label="Internal note (staff only, optional)",
+        required=False,
+        max_length=1000,
+        help_text="Up to 1,000 characters.",
+        widget=forms.Textarea(attrs={"rows": 2, "class": "form-control"}),
+    )
+
+
+class ExportDenyForm(forms.Form):
+    deny_reason = forms.ChoiceField(
+        label="Reason",
+        choices=(
+            ("contains_data", "Contains data"),
+            ("not_a_model", "Not a model"),
+            ("excessive_text", "Excessive text"),
+            ("policy", "Policy"),
+            ("other", "Other"),
+        ),
+        widget=forms.Select(attrs={"class": "form-control"}),
+    )
+    requester_note = forms.CharField(
+        label="Note to the requester (shown to them, optional)",
+        required=False,
+        max_length=1000,
+        help_text="Up to 1,000 characters.",
+        widget=forms.Textarea(attrs={"rows": 2, "class": "form-control"}),
+    )
+    note = forms.CharField(
+        label="Internal note (staff only, optional)",
+        required=False,
+        max_length=1000,
+        help_text="Up to 1,000 characters.",
+        widget=forms.Textarea(attrs={"rows": 2, "class": "form-control"}),
+    )

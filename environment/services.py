@@ -4,8 +4,13 @@ import uuid
 from collections import defaultdict
 from typing import Any, Dict, Iterable, Optional, Tuple
 
+from datetime import datetime, timezone
+
 import requests
 from django.apps import apps
+from django.utils.dateformat import format as date_format
+from django.utils.dateparse import parse_datetime
+from django.utils.timezone import is_naive, localtime, make_aware
 from django.contrib.sites.shortcuts import get_current_site
 from django.core.cache import cache
 from django.db import transaction
@@ -34,6 +39,7 @@ from environment.deserializers import (
 )
 from environment.entities import (
     DatasetsMonitoringEntry,
+    ExportHeld,
     ExportLink,
     ExportRefusal,
     ExportSettings,
@@ -95,6 +101,7 @@ from environment.models import (
     BucketSharingInvite,
     CloudGroup,
     CloudIdentity,
+    ExportRequestNotice,
     VMInstance,
     Workflow,
 )
@@ -1563,6 +1570,25 @@ def get_running_workflows(user: User):
     return Workflow.objects.filter(user=user, in_progress=True)
 
 
+EMPTY_FILE_MESSAGE = "Empty files cannot be uploaded."
+
+
+def upload_link_refusal(error) -> Tuple[str, int]:
+    """Message and HTTP status for an upload link the API did not issue.
+
+    The API's own message (a schema error, for example) is not meant for
+    users; the status says enough.
+    """
+    status = getattr(error, "api_status", None)
+    if status == 403:
+        return "You do not have permission to upload to this bucket.", 403
+    if status == 404:
+        return "This bucket was not found.", 404
+    if isinstance(status, int) and 400 <= status < 500:
+        return "The upload was not accepted. Check the file and try again.", 400
+    return "Uploading is not available right now. Please try again later.", 503
+
+
 @handle_api_error(
     "Signed URL Generation",
     GenerateSignedUrlFailed,
@@ -2071,7 +2097,11 @@ def get_shared_bucket(bucket_name: str, user: User):
 # The workbench API checks, copies and logs every download; the portal only
 # asks for it, the way it asks for a signed upload link, and shows the result.
 
-# Refusal codes the API returns, in the order a user is most likely to meet them.
+# Refusal codes the portal has words for, in the order a user is most likely
+# to meet them. All but `validator_failed` are codes the API answers a request
+# with; `validator_failed` it only stores on the record, in place of the
+# `not_checkable` the requester was answered with, so it reaches the portal on
+# a record and not on an answer.
 EXPORT_REFUSAL_CODES = (
     "not_authorized",
     "not_a_shared_bucket",
@@ -2081,10 +2111,35 @@ EXPORT_REFUSAL_CODES = (
     "content_refused",
     "too_large",
     "not_checkable",
+    "validator_failed",
     "quota_exceeded",
     "validation_failures_exceeded",
+    "too_many_pending",
+    "export_denied",
     "export_busy",
     "export_unavailable",
+)
+
+# Refusals about the file itself (its type, content or size, or the file or
+# bucket no longer being there for the user). Any other refusal is a limit, a
+# check that could not run, or the service being unavailable.
+EXPORT_FILE_REFUSAL_CODES = (
+    "format_not_allowed",
+    "signature_mismatch",
+    "content_refused",
+    "too_large",
+    "not_found",
+    "not_authorized",
+    "not_a_shared_bucket",
+)
+# Refusals the checks made about the file's content: they read the file and
+# refused what is in it.
+EXPORT_CONTENT_REFUSAL_CODES = ("content_refused",)
+# Not accepted because of a limit; the same request can work later.
+EXPORT_LIMIT_CODES = (
+    "too_many_pending",
+    "quota_exceeded",
+    "validation_failures_exceeded",
 )
 
 # Named in refusal messages only when the API cannot report its own settings.
@@ -2140,11 +2195,13 @@ def _parse_export_settings(data) -> Optional[ExportSettings]:
     if not isinstance(extensions, list) or not isinstance(max_bytes, int):
         return None
     expiry = data.get("link_expiry_seconds")
+    release_mode = data.get("release_mode")
     return ExportSettings(
         enabled=data.get("enabled") is True,
         allowed_extensions=[str(extension) for extension in extensions],
         max_bytes=max_bytes,
-        link_expiry_seconds=expiry if isinstance(expiry, int) else None,
+        link_expiry_seconds=expiry if isinstance(expiry, int) and expiry > 0 else None,
+        release_mode=release_mode if release_mode in ("hold_all", "auto") else None,
     )
 
 
@@ -2176,13 +2233,30 @@ def get_export_settings() -> ExportSettings:
     return export_settings
 
 
+def format_duration(seconds: Optional[int]) -> str:
+    """A short duration, e.g. "4 hours", "5 minutes" or "90 seconds"."""
+    if not isinstance(seconds, int) or seconds <= 0:
+        return ""
+    if seconds % 3600 == 0:
+        hours = seconds // 3600
+        return f"{hours} hour{'s' if hours != 1 else ''}"
+    if seconds >= 120:
+        minutes = round(seconds / 60)
+        return f"{minutes} minutes"
+    return f"{seconds} seconds"
+
+
 def export_help_context() -> dict:
-    """Template values for the download help line."""
+    """Template values for the download help line, as the API reports them:
+    formats, size cap and link lifetime in force, and whether downloads wait
+    for staff release."""
     export_settings = get_export_settings()
     return {
         "export_enabled": export_settings.enabled,
         "export_formats": ", ".join(export_settings.allowed_extensions),
         "export_max_size": format_byte_size(export_settings.max_bytes),
+        "export_link_lifetime": format_duration(export_settings.link_expiry_seconds),
+        "export_held": export_settings.release_mode == "hold_all",
     }
 
 
@@ -2199,39 +2273,74 @@ def _wait_text(seconds: int) -> str:
     return "about a minute" if minutes == 1 else f"about {minutes} minutes"
 
 
-# What a refusal's detail means for the user, by the detail's opening words.
-# The API may include a detail with content_refused and not_checkable; a
-# detail it does not send, or one not listed here, leaves the code's message.
-R_MODEL_DATA_MESSAGE = (
-    "This R object keeps data inside it. Fitted R models commonly keep their "
-    'training data; remove it before saving (see "R models" in the help above).'
-)
-EXPORT_DETAIL_MESSAGES = (
-    (
-        "too much text in the file",
-        "This file carries more text than a model file of this type normally does.",
+# What a refused file's `reason` (closed list from the workbench API) means
+# for the user.
+EXPORT_REASON_MESSAGES = {
+    "keeps_training_data": (
+        "This model file contains its training data. Remove the data and save "
+        "the model again."
     ),
-    ("rows of values found in the text", "This file contains rows of data."),
-    ("text found in the payload", "This file's weights contain text."),
-    ("text found in the array data", "This file's weights contain text."),
-    ("holds a data.frame", R_MODEL_DATA_MESSAGE),
-    ("holds a tbl_df", R_MODEL_DATA_MESSAGE),
-    ("holds a tbl", R_MODEL_DATA_MESSAGE),
-    ("holds a data.table", R_MODEL_DATA_MESSAGE),
-    ("holds a data frame", R_MODEL_DATA_MESSAGE),
-    ("a list of equal-length vectors", R_MODEL_DATA_MESSAGE),
-    ("top-level object has no class attribute", "Save the fitted model object itself."),
-    ("holds a table-shaped array", "Save the model alone, without training data."),
-)
+    "data_not_model": "This file looks like data, not a model.",
+    "too_much_text": (
+        "This file carries more text than a model file of this type normally does."
+    ),
+    "rows_of_text": "This file contains rows of data.",
+    "text_in_weights": "This file's weights contain text.",
+    "not_a_model_layout": "This file is not a valid file of its type.",
+    "unsupported_layout": (
+        "This variant of the format cannot be checked. Save it in the library's "
+        "default format."
+    ),
+    "check_did_not_finish": "This file could not be checked.",
+}
+
+# Why staff did not release a request (closed list from the workbench API).
+DENY_REASON_MESSAGES = {
+    "contains_data": "the file contains data",
+    "not_a_model": "the file is not a model",
+    "excessive_text": "the file contains more text than a model needs",
+    "policy": "downloading it is not permitted under the data policy",
+    "other": "the reviewer did not release it",
+}
+
+# Shown with a refusal when the extra help applies: an R model file that keeps
+# its training data.
+R_TRAINING_DATA_GUIDANCE = "r_training_data"
 
 
-def export_detail_message(detail) -> Optional[str]:
-    """The text for a refusal detail the API sent, if it is a known one."""
-    if not isinstance(detail, str):
-        return None
-    for opening, message in EXPORT_DETAIL_MESSAGES:
-        if detail.startswith(opening):
-            return message
+def export_reason_message(reason) -> Optional[str]:
+    """The text for a refused file's reason, if it is a known one."""
+    return EXPORT_REASON_MESSAGES.get(reason) if isinstance(reason, str) else None
+
+
+def deny_reason_message(deny_reason) -> str:
+    """Why a request was not released, in plain words."""
+    return DENY_REASON_MESSAGES.get(deny_reason, DENY_REASON_MESSAGES["other"])
+
+
+def reviewer_note_text(deny_note) -> str:
+    """The reviewer's note to the requester, as a sentence to append."""
+    if not isinstance(deny_note, str) or not deny_note.strip():
+        return ""
+    return f' Reviewer\'s note: "{deny_note.strip()[:1000]}"'
+
+
+def export_guidance(reason, filename) -> Optional[str]:
+    """Which extra help to show with a refused file, if any."""
+    if reason == "keeps_training_data" and str(filename or "").lower().endswith(".rds"):
+        return R_TRAINING_DATA_GUIDANCE
+    return None
+
+
+def export_code_guidance(code, filename) -> Optional[str]:
+    """Which extra help to show for a refusal known only by its code.
+
+    A request record carries the refusal code, not the check's finding, so an
+    R model file the checks refused on its content is shown the help for
+    removing the data: that is what a refused `.rds` almost always carries.
+    """
+    if code in EXPORT_CONTENT_REFUSAL_CODES:
+        return export_guidance("keeps_training_data", filename)
     return None
 
 
@@ -2239,6 +2348,8 @@ def export_refusal_message(
     code: str,
     export_settings: Optional[ExportSettings] = None,
     retry_after_seconds: Optional[int] = None,
+    deny_reason: Optional[str] = None,
+    deny_note: Optional[str] = None,
 ) -> str:
     """The text shown to the user for a refusal code."""
     export_settings = export_settings or get_export_settings()
@@ -2263,13 +2374,28 @@ def export_refusal_message(
     if code == "content_refused":
         return (
             "This file looks like data rather than a trained model, so it cannot "
-            "be downloaded. A fitted R model that keeps its training data is "
-            'refused too; see "R models" in the help above.'
+            "be downloaded."
+        )
+    if code == "too_many_pending":
+        return (
+            "You already have the most download requests waiting for review. "
+            "Wait until one of them is reviewed, then request again."
+        )
+    if code == "export_denied":
+        return (
+            "A reviewer did not release this file "
+            f"({deny_reason_message(deny_reason)}).{reviewer_note_text(deny_note)} "
+            "Change the file and request the download again."
         )
     if code == "not_checkable":
         return (
             "This file could not be checked for export; contact support if it is "
             "a model you need."
+        )
+    if code == "validator_failed":
+        return (
+            "The check of this file did not finish, so it could not be checked "
+            "for export. Request the download again."
         )
     if code == "too_large":
         return f"The file is larger than the download limit of {max_size} per file."
@@ -2359,15 +2485,14 @@ def request_shared_bucket_export(
     if not isinstance(data, dict):
         data = {}
 
+    held = _held_export(response, data, full_path)
+    if held is not None:
+        if held.state == "checking":
+            _remember_checking(user, held.export_id)
+        return held
+
     if response.ok and data.get("signed_url"):
-        return ExportLink(
-            signed_url=data["signed_url"],
-            filename=data.get("filename") or full_path.rsplit("/", 1)[-1],
-            export_id=data.get("export_id"),
-            size=data.get("size"),
-            format=data.get("format"),
-            expires_in=data.get("expires_in"),
-        )
+        return export_link_from(data, full_path.rsplit("/", 1)[-1])
 
     code = data.get("error")
     if code not in EXPORT_REFUSAL_CODES:
@@ -2391,16 +2516,99 @@ def request_shared_bucket_export(
             data.get("export_id"),
             bucket_name,
         )
-    message = export_refusal_message(code, retry_after_seconds=retry_after)
-    if code in ("content_refused", "not_checkable"):
-        message = export_detail_message(data.get("detail")) or message
+    message = export_refusal_message(
+        code,
+        retry_after_seconds=retry_after,
+        deny_reason=data.get("deny_reason"),
+        deny_note=data.get("deny_note"),
+    )
+    reason = data.get("reason") if isinstance(data.get("reason"), str) else None
+    message = export_reason_message(reason) or message
     return ExportRefusal(
+        reason=reason,
+        guidance=export_guidance(reason, full_path),
         code=code,
         message=message,
         export_id=data.get("export_id"),
         retry_after_seconds=retry_after if isinstance(retry_after, int) else None,
         status=status,
     )
+
+
+def export_link_from(data: dict, filename: str = "") -> ExportLink:
+    """A download link from the API's success body."""
+
+    def text(name):
+        value = data.get(name)
+        return value if isinstance(value, str) else None
+
+    def number(name):
+        value = data.get(name)
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    return ExportLink(
+        signed_url=data["signed_url"],
+        filename=text("filename") or filename,
+        export_id=text("export_id"),
+        size=number("size"),
+        format=text("format"),
+        expires_in=number("expires_in"),
+        expires_at=parse_api_datetime(data.get("expires_at")),
+        crc32c=text("crc32c"),
+        md5_hash=text("md5_hash"),
+    )
+
+
+def _remember_checking(user, export_id: str) -> None:
+    """Note that the user was told this request is being checked, so that a
+    later refusal (the copy for review failed) is told to them too."""
+    try:
+        ExportRequestNotice.objects.get_or_create(
+            user=user, export_id=export_id, state="checking"
+        )
+    except Exception:
+        logger.warning("Could not note an export request being checked", exc_info=True)
+
+
+def _export_uuid(value) -> Optional[str]:
+    try:
+        return str(uuid.UUID(str(value)))
+    except ValueError:
+        return None
+
+
+def _held_export(response, data: dict, full_path: str) -> Optional[ExportHeld]:
+    """An export request being checked and copied for review (202
+    export_checking), held for staff release (202 export_held) or already
+    released (200 export_released): no link in any of them."""
+    state = data.get("state")
+    if not response.ok or state not in ("checking", "pending_release", "released"):
+        return None
+    export_id = _export_uuid(data.get("export_id"))
+    if export_id is None:
+        return None
+    return ExportHeld(
+        export_id=export_id,
+        state=state,
+        filename=data.get("filename") or full_path.rsplit("/", 1)[-1],
+        size=data.get("size") if isinstance(data.get("size"), int) else None,
+        format=data.get("format"),
+        hold_expires_at=parse_api_datetime(data.get("hold_expires_at")),
+        link_window_ends_at=parse_api_datetime(data.get("link_window_ends_at")),
+    )
+
+
+def parse_api_datetime(value) -> Optional[datetime]:
+    """An ISO-8601 time from the API, or None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = parse_datetime(value)
+    except ValueError:
+        return None
+    if parsed is not None and is_naive(parsed):
+        parsed = make_aware(parsed, timezone.utc)
+    return parsed
 
 
 def parse_export_request(full_path, generation) -> Tuple[Optional[str], Optional[int]]:
@@ -2440,12 +2648,61 @@ def is_export_retryable(code, retry_after_seconds) -> bool:
     )
 
 
+CHECKING_MESSAGE = (
+    "The file's type and size were accepted and a copy is being made for review. "
+    "A large file can take a few hours. You can leave this page: the request "
+    "stays on your download requests."
+)
+
+
+def held_export_message(held: ExportHeld) -> str:
+    if held.state == "checking":
+        return CHECKING_MESSAGE
+    if held.state == "released":
+        until = (
+            f" by {date_format(localtime(held.link_window_ends_at), 'j F Y')}"
+            if held.link_window_ends_at
+            else ""
+        )
+        return (
+            "This file has already been released. Get the download link from "
+            f"your download requests{until}."
+        )
+    expires = (
+        f" If it is not reviewed by {date_format(localtime(held.hold_expires_at), 'j F Y')}, "
+        "the request expires."
+        if held.hold_expires_at
+        else ""
+    )
+    return (
+        "The file's type and size were accepted and it is waiting for a staff "
+        "member to release it: a reviewer decides whether it may leave the "
+        "platform, and there is no download link yet. You will be notified when "
+        f"it is reviewed.{expires}"
+    )
+
+
 def export_result_payload(result) -> Tuple[dict, int]:
     """JSON body and HTTP status for a view to return.
 
     A "try again" answer carries "retry": true, so the page shows it as a
     notice, not as a refusal.
     """
+    if isinstance(result, ExportHeld):
+        return {
+            "state": result.state,
+            "export_id": result.export_id,
+            "filename": result.filename,
+            "size": result.size,
+            "format": result.format,
+            "hold_expires_at": (
+                result.hold_expires_at.isoformat() if result.hold_expires_at else None
+            ),
+            "message": held_export_message(result),
+            "status_url": reverse(
+                "shared_bucket_export_status", kwargs={"export_id": result.export_id}
+            ),
+        }, (200 if result.state == "released" else 202)
     if isinstance(result, ExportLink):
         return {
             "signed_url": result.signed_url,
@@ -2464,4 +2721,11 @@ def export_result_payload(result) -> Tuple[dict, int]:
         payload["retry_after_seconds"] = result.retry_after_seconds
     if is_export_retryable(result.code, result.retry_after_seconds):
         payload["retry"] = True
+    if result.code in EXPORT_LIMIT_CODES:
+        # A limit, not a refused file: shown as a notice.
+        payload["notice"] = True
+    if result.reason:
+        payload["reason"] = result.reason
+    if result.guidance:
+        payload["guidance"] = result.guidance
     return payload, result.status

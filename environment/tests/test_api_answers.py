@@ -41,10 +41,8 @@ def api_answer(status_code, body):
     return response
 
 
-R_GUIDANCE = """fit$model <- NULL; fit$data <- NULL; fit$y <- NULL
-fit$residuals <- NULL; fit$fitted.values <- NULL; fit$effects <- NULL; fit$qr$qr <- NULL
-saveRDS(fit, "model.rds")
-# or: fit <- butcher::butcher(fit)"""
+R_GUIDANCE = """fit <- butcher::butcher(fit)
+saveRDS(fit, "model.rds")"""
 
 
 class ExportAnswersTestCase(TestCase):
@@ -85,52 +83,52 @@ class ExportAnswersTestCase(TestCase):
         self.assertEqual(payload["retry_after_seconds"], 600)
         self.assertNotIn("retry", payload)
 
-    def test_details_are_shown_in_the_users_words(self):
-        for detail, expected in (
-            (
-                "holds a data.frame; fitted R models commonly keep their training "
-                "data; remove it before export (...)",
-                services.R_MODEL_DATA_MESSAGE,
-            ),
-            (
-                "a list of equal-length vectors (data frame shape); ...",
-                services.R_MODEL_DATA_MESSAGE,
-            ),
-            (
-                "too much text in the file (metadata)",
-                "This file carries more text than a model file of this type "
-                "normally does.",
-            ),
-            (
-                "rows of values found in the text of the file",
-                "This file contains rows of data.",
-            ),
-            ("text found in the payload", "This file's weights contain text."),
-            (
-                "top-level object has no class attribute",
-                "Save the fitted model object itself.",
-            ),
-            (
-                "holds a table-shaped array [5000, 8] beside the model",
-                "Save the model alone, without training data.",
-            ),
-        ):
+    def test_reasons_are_shown_in_the_users_words(self):
+        for reason in services.EXPORT_REASON_MESSAGES:
             result = self.export(
-                422, {"error": "content_refused", "message": "x", "detail": detail}
+                422,
+                {
+                    "error": "content_refused",
+                    "message": "x",
+                    "reason": reason,
+                    "export_id": "e",
+                },
             )
-            self.assertEqual(result.message, expected, detail)
+            self.assertEqual(
+                result.message, services.EXPORT_REASON_MESSAGES[reason], reason
+            )
+            payload, _status = export_result_payload(result)
+            self.assertEqual(payload["reason"], reason)
 
-    def test_without_a_detail_the_code_message_points_to_the_r_guidance(self):
-        for body in (
-            {"error": "content_refused", "message": "x"},
-            {"error": "content_refused", "message": "x", "detail": "something new"},
-        ):
-            result = self.export(422, body)
-            self.assertIn("looks like data rather than a trained model", result.message)
-            self.assertIn('"R models"', result.message)
+    def test_r_guidance_only_for_an_r_model_that_keeps_its_data(self):
+        cases = (
+            ("model.rds", "keeps_training_data", "r_training_data"),
+            ("model.RDS", "keeps_training_data", "r_training_data"),
+            ("model.pkl", "keeps_training_data", None),
+            ("model.rds", "data_not_model", None),
+            ("model.rds", None, None),
+        )
+        for name, reason, guidance in cases:
+            body = {"error": "content_refused", "message": "x"}
+            if reason:
+                body["reason"] = reason
+            with patch(
+                "environment.api.export_shared_bucket_file",
+                return_value=api_answer(422, body),
+            ):
+                result = request_shared_bucket_export("bucket", name, self.user)
+            self.assertEqual(result.guidance, guidance, (name, reason))
+            payload, _status = export_result_payload(result)
+            self.assertEqual(payload.get("guidance"), guidance, (name, reason))
 
-    def test_help_text_carries_the_r_guidance_as_given(self):
-        rendered = render_to_string(
+    def test_unknown_reason_keeps_the_code_message(self):
+        result = self.export(
+            422, {"error": "content_refused", "message": "x", "reason": "new_one"}
+        )
+        self.assertIn("looks like data rather than a trained model", result.message)
+
+    def test_r_guidance_is_the_contracts_text_and_not_in_the_general_help(self):
+        help_text = render_to_string(
             "environment/_shared_bucket_download_help.html",
             {
                 "export_enabled": True,
@@ -138,11 +136,14 @@ class ExportAnswersTestCase(TestCase):
                 "export_max_size": "5 GB",
             },
         )
-        code = rendered.split("<code>", 1)[1].split("</code>", 1)[0]
+        self.assertNotIn("butcher", help_text)
+        guidance = render_to_string("environment/_export_r_guidance.html")
         from html import unescape
 
-        self.assertEqual(unescape(code), R_GUIDANCE)
-        self.assertIn("Fitted R models commonly keep their training data", rendered)
+        block = guidance.split("<pre", 1)[1]
+        code = unescape(block.split("<code>", 1)[1].split("</code>", 1)[0])
+        self.assertEqual(code, R_GUIDANCE)
+        self.assertIn("predict(fit, newdata)", unescape(guidance))
 
 
 @skipIf(

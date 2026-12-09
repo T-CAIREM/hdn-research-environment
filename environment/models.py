@@ -172,3 +172,37 @@ class VMInstance(models.Model):
 
     class Meta:
         unique_together = ("instance_type", "machine_type", "region", "cpu")
+
+
+class ModelExportReview(models.Model):
+    """Carries the permission to review model export requests (no table).
+
+    Grant `environment.review_model_exports` to a user or a group; the person
+    must also be listed in the workbench API's MODEL_EXPORT_STAFF with the
+    cloud identity email the portal sends for them.
+    """
+
+    class Meta:
+        managed = False
+        default_permissions = ()
+        permissions = [
+            ("review_model_exports", "Can review model export requests"),
+        ]
+
+
+class ExportRequestNotice(models.Model):
+    """A release or denial of an export request the user has been told about."""
+
+    user = models.ForeignKey(
+        "user.User", related_name="export_request_notices", on_delete=models.CASCADE
+    )
+    export_id = models.UUIDField()
+    state = models.CharField(max_length=32)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["user", "export_id", "state"], name="unique_export_notice"
+            )
+        ]

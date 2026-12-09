@@ -452,3 +452,102 @@ class ApiRequestShapesTestCase(TestCase):
                 },
             ),
         )
+
+    def test_export_requests_and_their_review(self):
+        from django.contrib.auth.models import Permission
+
+        from environment.tests.test_export_release_hold import EXPORT_ID, record
+
+        self.user.user_permissions.add(
+            Permission.objects.get(
+                content_type__app_label="environment",
+                codename="review_model_exports",
+            )
+        )
+        staff_record = dict(record(), user_email=EMAIL)
+        self.responses.update(
+            {
+                "/sharing/export/requests": {"exports": [record()]},
+                f"/sharing/export/requests/{EXPORT_ID}": record("checking"),
+                "/link": {"signed_url": "https://storage.example/copy"},
+                "/sharing/export/review": {
+                    "exports": [staff_record],
+                    "total": 1,
+                    "next_cursor": None,
+                },
+                f"/sharing/export/review/{EXPORT_ID}": staff_record,
+                "/release": dict(staff_record, state="released"),
+                "/deny": dict(staff_record, state="denied"),
+                "/inspect": {"signed_url": "https://storage.example/audit"},
+            }
+        )
+        target = {"export_id": EXPORT_ID}
+        self.call("GET", "shared_bucket_export_requests")
+        self.call("GET", "shared_bucket_export_status", kwargs=target)
+        self.call("POST", "shared_bucket_export_link", kwargs=target, form=True)
+        self.call("GET", "export_review_queue", {"cursor": "abc"})
+        self.call("GET", "export_review_detail", kwargs=target)
+        self.call("POST", "export_review_release", {"note": "ok"}, target, form=True)
+        self.call(
+            "POST",
+            "export_review_deny",
+            {"deny_reason": "other", "note": "internal", "requester_note": "to you"},
+            target,
+            form=True,
+        )
+        self.call("POST", "export_review_inspect", kwargs=target, form=True)
+        self.assert_sent(
+            ("GET", "/sharing/export/requests", {"user_email": EMAIL}, None),
+            (
+                "GET",
+                f"/sharing/export/requests/{EXPORT_ID}",
+                {"user_email": EMAIL},
+                None,
+            ),
+            (
+                "POST",
+                f"/sharing/export/requests/{EXPORT_ID}/link",
+                {},
+                {"user_email": EMAIL},
+            ),
+            (
+                "GET",
+                "/sharing/export/review",
+                {
+                    "staff_email": EMAIL,
+                    "state": "pending_release",
+                    "limit": "50",
+                    "cursor": "abc",
+                },
+                None,
+            ),
+            (
+                "GET",
+                f"/sharing/export/review/{EXPORT_ID}",
+                {"staff_email": EMAIL},
+                None,
+            ),
+            (
+                "POST",
+                f"/sharing/export/review/{EXPORT_ID}/release",
+                {},
+                {"staff_email": EMAIL, "note": "ok"},
+            ),
+            (
+                "POST",
+                f"/sharing/export/review/{EXPORT_ID}/deny",
+                {},
+                {
+                    "staff_email": EMAIL,
+                    "deny_reason": "other",
+                    "note": "internal",
+                    "requester_note": "to you",
+                },
+            ),
+            (
+                "POST",
+                f"/sharing/export/review/{EXPORT_ID}/inspect",
+                {},
+                {"staff_email": EMAIL},
+            ),
+        )

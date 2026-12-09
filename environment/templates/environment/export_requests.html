@@ -1,0 +1,123 @@
+{% extends 'base.html' %}
+
+{% load static %}
+
+{% block local_css %}
+<link rel="stylesheet" type="text/css" href="{% static 'environment/css/environment-base.css' %}">
+<link rel="stylesheet" type="text/css" href="{% static 'environment/css/management_views.css' %}">
+<style>
+  /* Bootstrap 4.1 has no word-break utility, and object paths are long
+     single words. */
+  #export-requests .export-path { display: block; max-width: 26rem; }
+  #export-requests .export-name { overflow-wrap: break-word; word-break: break-word; }
+  #export-requests td, #export-requests th { vertical-align: top; }
+  /* .sr-only is positioned absolutely: give it a containing block here, or it
+     escapes the scrolling box and widens the page again. */
+  #export-requests th { position: relative; }
+  #export-requests .export-state-notes { max-width: 34rem; }
+  /* The theme paints every badge's text white, which on the amber badge is
+     all but unreadable; put Bootstrap's own dark text back, here only. */
+  #export-requests .badge-warning { color: #212529; }
+</style>
+{% endblock %}
+
+{% block local_js_bottom %}
+<script src="{% static 'environment/js/export_status.js' %}"></script>
+<script src="{% static 'environment/js/export_requests_page.js' %}"></script>
+{% endblock %}
+
+{% block title %}Your download requests{% endblock %}
+
+{% block content %}
+<div class="container">
+  {% include "message_snippet.html" %}
+  <h3 class="mb-4 jumbotron">Your download requests</h3>
+  <p>
+    Model files you asked to download from shared buckets in the last 30 days. A file of an accepted type may be
+    copied for review and wait for a staff member, who looks at what it contains and decides whether it may leave the
+    platform; you are told in your portal notifications when it is released or not released. This page updates itself
+    while a file is being checked and copied.
+  </p>
+  {% if not error and limited_count %}
+    <p class="text-muted" id="export-requests-limited">
+      {% if show_all %}
+        Listing {{ limited_count }} request{{ limited_count|pluralize }} that {{ limited_count|pluralize:"was,were" }} not accepted because of a limit.
+        <a href="{% url 'shared_bucket_export_requests' %}">Hide them</a>
+      {% else %}
+        {{ limited_count }} request{{ limited_count|pluralize }} that {{ limited_count|pluralize:"was,were" }} not accepted because of a limit (for example, too many requests already waiting) {{ limited_count|pluralize:"is,are" }} not listed.
+        <a href="{% url 'shared_bucket_export_requests' %}?show=all">Show them</a>
+      {% endif %}
+    </p>
+  {% endif %}
+  {% if error %}
+    <div class="alert alert-danger" role="alert">{{ error }}</div>
+  {% elif not requests %}
+    <p class="text-muted" id="no-export-requests">You have no {% if limited_count and not show_all %}other {% endif %}download requests.</p>
+  {% else %}
+    <div class="table-responsive">
+      <table class="table table-sm" id="export-requests">
+        <thead>
+          <tr>
+            <th scope="col">File</th>
+            <th scope="col">Size</th>
+            <th scope="col">Requested</th>
+            <th scope="col">State</th>
+            <th scope="col"><span class="sr-only">Download</span></th>
+          </tr>
+        </thead>
+        <tbody>
+        {% for item in requests %}
+          <tr{% if item.record.state == "checking" %} data-export-status-url="{% url 'shared_bucket_export_status' export_id=item.record.export_id %}"{% endif %}>
+            <td>
+              <strong class="export-name">{{ item.record.filename|default:item.record.object_name }}</strong>
+              <small class="text-muted text-truncate export-path" title="{{ item.record.bucket_name }}/{{ item.record.object_name }}">{{ item.record.bucket_name }}/{{ item.record.object_name }}</small>
+            </td>
+            <td class="text-nowrap">{{ item.size_text }}</td>
+            <td class="text-nowrap">{{ item.record.requested_at|date:"j M Y, H:i"|default:"" }}</td>
+            <td>
+              <span class="badge {{ item.state_badge }}">{{ item.state_label }}</span>
+              <div class="export-state-notes">
+                {% if item.record.state == "pending_release" and item.record.hold_expires_at %}
+                  <small class="text-muted d-block">Expires {{ item.record.hold_expires_at|date:"j M Y" }} if not reviewed</small>
+                {% endif %}
+                {% if item.record.reviewed_at %}
+                  <small class="text-muted d-block">Reviewed {{ item.record.reviewed_at|date:"j M Y, H:i" }}</small>
+                {% endif %}
+                {% if item.record.state == "checking" or item.record.state == "refused" or item.record.state == "expired" %}
+                  <small class="d-block">{{ item.message }}</small>
+                {% endif %}
+                {% if item.deny_text %}
+                  <small class="d-block">Reason: {{ item.deny_text }}</small>
+                {% endif %}
+                {% if item.record.state == "denied" and item.record.deny_note %}
+                  <small class="d-block">Reviewer's note: {{ item.record.deny_note }}</small>
+                {% endif %}
+                {% if item.record.state == "released" and item.record.link_window_ends_at %}
+                  <small class="text-muted d-block">Get the link by {{ item.record.link_window_ends_at|date:"j M Y" }}</small>
+                {% endif %}
+                {% if item.guidance == "r_training_data" %}
+                  <details class="mt-1">
+                    <summary><small>How to remove the data from an R model</small></summary>
+                    {% include "environment/_export_r_guidance.html" %}
+                  </details>
+                {% endif %}
+              </div>
+            </td>
+            <td class="text-right">
+              {% if item.record.state == "released" %}
+                <form method="post" action="{% url 'shared_bucket_export_link' export_id=item.record.export_id %}">
+                  {% csrf_token %}
+                  <button type="submit" class="btn btn-sm btn-primary text-nowrap">Get download link</button>
+                </form>
+              {% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% if requests|length >= 200 %}<p class="text-muted small">Only the latest 200 requests are shown.</p>{% endif %}
+  {% endif %}
+  <a href="{% url 'research_environments' %}" class="btn btn-secondary mt-2">Back to Environments</a>
+</div>
+{% endblock %}
