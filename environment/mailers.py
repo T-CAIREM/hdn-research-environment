@@ -15,6 +15,14 @@ PublishedProject = apps.get_model("project", "PublishedProject")
 User = Model
 
 
+def _one_line(value, limit: int) -> str:
+    """The text on one line, without control characters, at most `limit`
+    characters: file names and notes are written by users, and a subject must
+    not carry a line break."""
+    printable = "".join(char if char.isprintable() else " " for char in str(value))
+    return " ".join(printable.split())[:limit]
+
+
 def send_billing_sharing_confirmation(
     site_domain: str, invite: BillingAccountSharingInvite
 ):
@@ -78,6 +86,37 @@ def send_environment_access_expired(
     }
     body = loader.render_to_string(
         "environment/email/environment_access_expired.html", email_context
+    )
+    send_mail(
+        subject, body, settings.DEFAULT_FROM_EMAIL, [user.email], fail_silently=False
+    )
+
+
+def send_export_decision(
+    site_domain: str,
+    user: User,
+    released: bool,
+    filename: str,
+    message: str,
+    get_link_by: str = "",
+):
+    """Tell the user by e-mail that a reviewer released or did not release
+    their download request. The e-mail names the page of their download
+    requests; it never carries a download link."""
+    requests_path = reverse("shared_bucket_export_requests")
+    outcome = "Released" if released else "Not Released"
+    subject = (
+        f"{settings.SITE_NAME} Download Request {outcome}: "
+        f"{_one_line(filename, 100)}"
+    )
+    email_context = {
+        "signature": settings.EMAIL_SIGNATURE,
+        "message": _one_line(message, 700),
+        "get_link_by": get_link_by,
+        "requests_url": f"https://{site_domain}{requests_path}",
+    }
+    body = loader.render_to_string(
+        "environment/email/export_decision.html", email_context
     )
     send_mail(
         subject, body, settings.DEFAULT_FROM_EMAIL, [user.email], fail_silently=False

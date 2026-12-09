@@ -234,7 +234,7 @@ def export_review_release(request, export_id):
     except ExportRequestFailed as failure:
         _review_failure(request, failure, export_id)
     else:
-        export_requests.notify_decision(record)
+        export_requests.notify_decision(record, request)
         messages.success(
             request,
             "Released. The requester can now get the download link and is told "
@@ -263,7 +263,7 @@ def export_review_deny(request, export_id):
     except ExportRequestFailed as failure:
         _review_failure(request, failure, export_id)
     else:
-        export_requests.notify_decision(record)
+        export_requests.notify_decision(record, request)
         messages.success(request, "Not released. The requester is told in the portal.")
     return redirect("export_review_detail", export_id=export_id)
 

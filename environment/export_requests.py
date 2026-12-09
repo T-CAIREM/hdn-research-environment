@@ -6,7 +6,8 @@ download link until a staff member releases the request. This module asks the
 API for a user's requests (all of them, or one while it is being checked and
 copied) and for the link of a released one, carries the staff review calls,
 and tells users in the portal when a request of theirs is released, not
-released, or could not be copied for review.
+released, or could not be copied for review; a reviewer's decision made in the
+portal is also sent to the requester by e-mail.
 
 The API confirms every export id against the acting user (`user_email`) or the
 acting staff member (`staff_email`); the portal sends the signed-in person's
@@ -19,12 +20,13 @@ from datetime import timedelta
 from typing import List, Optional
 
 import requests
+from django.contrib.sites.shortcuts import get_current_site
 from django.core.cache import cache
 from django.db import IntegrityError, transaction
 from django.urls import reverse
 from django.utils.timezone import now
 
-from environment import api
+from environment import api, mailers
 from environment.entities import ExportLink, ExportRequest
 from environment.models import CloudIdentity, ExportRequestNotice
 from environment.services import (
@@ -731,27 +733,59 @@ def _notify(user, message: str, url: str) -> None:
     create_notification(user, NotificationType.GENERIC, message[:500], url=url)
 
 
-def _notify_once(user, record: ExportRequest, url: str) -> None:
-    """Tell the user about the record's state unless they were told before."""
+def _first_notice(user, record: ExportRequest) -> bool:
+    """Note that the user is told about the record's state; False when they
+    were told before."""
     try:
         with transaction.atomic():
             ExportRequestNotice.objects.create(
                 user=user, export_id=record.export_id, state=record.state
             )
     except IntegrityError:
-        return
-    _notify(user, _decision_message(record), url)
+        return False
+    return True
 
 
-def notify_decision(record: ExportRequest) -> None:
-    """Tell the requester, in the portal's notifications, that a reviewer has
-    just released or not released this request: `record` is the API's answer
-    to the review call.
+def _notify_once(user, record: ExportRequest, url: str) -> None:
+    """Tell the user about the record's state unless they were told before."""
+    if _first_notice(user, record):
+        _notify(user, _decision_message(record), url)
+
+
+def _mail_decision(user, record: ExportRequest, request) -> None:
+    """E-mail the user the decision on their request, at their portal account
+    address. Never raises: the address is kept out of the log."""
+    try:
+        if not user.email:
+            return
+        released = record.state == "released"
+        mailers.send_export_decision(
+            get_current_site(request).domain,
+            user,
+            released=released,
+            filename=record.filename or record.object_name or "a file",
+            message=_decision_message(record),
+            get_link_by=(
+                _day(record.link_window_ends_at)
+                if released and record.link_window_ends_at
+                else ""
+            ),
+        )
+    except Exception as error:
+        logger.warning("Export decision e-mail not sent: %s", type(error).__name__)
+
+
+def notify_decision(record: ExportRequest, request) -> None:
+    """Tell the requester, in the portal's notifications and by e-mail, that a
+    reviewer has just released or not released this request: `record` is the
+    API's answer to the review call.
 
     The requester is the one portal user whose cloud identity email is the
     record's (case aside). When there is none, or more than one, nothing is
     done here and they are told when they next view the portal's environment
-    pages, as is anyone already told. Never raises.
+    pages, as is anyone already told. The e-mail is sent only here, with the
+    first notice, so a repeated review and the page views send none; either of
+    the two can fail without stopping the other. Never raises.
     """
     try:
         if record.state not in NOTIFY_STATES or not record.user_email:
@@ -763,9 +797,17 @@ def notify_decision(record: ExportRequest) -> None:
         )
         if len(identities) != 1:
             return
-        _notify_once(
-            identities[0].user, record, reverse("shared_bucket_export_requests")
-        )
+        user = identities[0].user
+        if not _first_notice(user, record):
+            return
+        try:
+            _notify(
+                user,
+                _decision_message(record),
+                reverse("shared_bucket_export_requests"),
+            )
+        finally:
+            _mail_decision(user, record, request)
     except Exception:
         logger.warning("Export decision not notified at review", exc_info=True)
 
@@ -776,7 +818,7 @@ def notify_decisions(user, records: Optional[list] = None) -> None:
     about a request they were told was being checked that was then refused
     (the copy for review failed).
 
-    A reviewer's decision made in the portal is told at once
+    A reviewer's decision made in the portal is told at once, and by e-mail
     (notify_decision). The API sends the portal no events, so the user's
     requests are also read when they view the portal's environment pages: at
     most every few minutes unless the records are passed in. Never raises.

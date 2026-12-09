@@ -1,7 +1,8 @@
 """Model export requests held for staff release: the requester's side, the
-staff review pages and the in-portal notifications."""
+staff review pages, the in-portal notifications and the decision e-mail."""
 
 import json
+from smtplib import SMTPRecipientsRefused
 from unittest import skipIf
 from unittest.mock import MagicMock, patch
 
@@ -9,9 +10,12 @@ from django.apps import apps
 from django.conf import settings
 from django.contrib.auth.models import Permission
 from django.contrib.messages import get_messages
+from django.contrib.sites.models import Site
+from django.core import mail
 from django.core.cache import cache
+from django.core.mail.backends.base import BaseEmailBackend
 from django.template.loader import render_to_string
-from django.test import Client, TestCase
+from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 
 import environment.export_requests as export_requests
@@ -60,6 +64,15 @@ def record(state="pending_release", **extra):
 
 def shown(response):
     return [str(message) for message in get_messages(response.wsgi_request)]
+
+
+class RefusingEmailBackend(BaseEmailBackend):
+    """A mail server that refuses the recipient, naming them in the error."""
+
+    def send_messages(self, email_messages):
+        raise SMTPRecipientsRefused(
+            {address: (550, b"refused") for address in email_messages[0].to}
+        )
 
 
 class HeldExportAnswersTestCase(TestCase):
@@ -714,6 +727,205 @@ class StaffReviewTestCase(TestCase):
         self.assertEqual([entry.levelname for entry in logs.records], ["WARNING"])
         self.assertNotIn(member.cloud_identity.email, "\n".join(logs.output).lower())
         self.assertEqual(self.told(member), [])
+
+    def emailed(self):
+        """The one e-mail sent: its subject and its body on one line."""
+        (message,) = mail.outbox
+        return message, " ".join(message.body.split())
+
+    def requests_page(self):
+        return (
+            f"https://{Site.objects.get_current().domain}"
+            f"{reverse('shared_bucket_export_requests')}"
+        )
+
+    def test_release_emails_the_requester_once(self):
+        member = create_user("member")
+        released = self.staff_record(
+            "released", link_window_ends_at="2026-12-15T10:00:00Z"
+        )
+        with patch(
+            "environment.api.release_export", return_value=api_answer(200, released)
+        ):
+            self.post("export_review_release")
+            # A repeated review sends no second e-mail.
+            self.post("export_review_release")
+        message, body = self.emailed()
+        # The portal account's address, not the cloud identity's.
+        self.assertEqual(message.to, ["member@example.com"])
+        self.assertEqual(message.from_email, settings.DEFAULT_FROM_EMAIL)
+        self.assertEqual(
+            message.subject,
+            f"{settings.SITE_NAME} Download Request Released: model.pt",
+        )
+        self.assertIn('Your download request for "model.pt" was released.', body)
+        self.assertIn("The download link must be obtained by 15 December 2026.", body)
+        self.assertIn(self.requests_page(), body)
+        # The only address in it is the page of their requests: no link to
+        # the file or to storage.
+        self.assertEqual(body.count("://"), 1)
+        self.assertNotIn("bucket-own", body)
+        self.assertNotIn("member@cloud.example.com", body)
+        # Their own pages tell them nothing more, in the portal or by e-mail.
+        export_requests.notify_decisions(member, [export_requests._record(released)])
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(len(self.told(member)), 1)
+
+    def test_deny_emails_the_reason_and_the_note_to_the_requester(self):
+        create_user("member")
+        with patch(
+            "environment.api.deny_export",
+            return_value=api_answer(
+                200,
+                self.staff_record(
+                    "denied",
+                    deny_reason="contains_data",
+                    deny_note="Remove the embedded table.",
+                    review_note="seen rows of data",
+                    link_window_ends_at="2026-12-15T10:00:00Z",
+                ),
+            ),
+        ):
+            self.post(
+                "export_review_deny",
+                {
+                    "deny_reason": "contains_data",
+                    "note": "seen rows of data",
+                    "requester_note": "Remove the embedded table.",
+                },
+            )
+        message, body = self.emailed()
+        self.assertEqual(message.to, ["member@example.com"])
+        self.assertEqual(
+            message.subject,
+            f"{settings.SITE_NAME} Download Request Not Released: model.pt",
+        )
+        self.assertIn(
+            'Your download request for "model.pt" was not released: the file '
+            'contains data. Reviewer\'s note: "Remove the embedded table."',
+            body,
+        )
+        self.assertNotIn("seen rows of data", body)
+        self.assertNotIn("must be obtained by", body)
+        self.assertIn(self.requests_page(), body)
+        self.assertEqual(body.count("://"), 1)
+
+    def test_no_email_without_a_requester_to_send_it_to(self):
+        released = self.staff_record("released")
+        # No portal user has the record's identity.
+        with patch(
+            "environment.api.release_export", return_value=api_answer(200, released)
+        ):
+            self.post("export_review_release")
+        # The requester was told by their own pages before the review answered.
+        member = create_user("member")
+        export_requests.notify_decisions(member, [export_requests._record(released)])
+        self.assertEqual(len(self.told(member)), 1)
+        with patch(
+            "environment.api.release_export", return_value=api_answer(200, released)
+        ):
+            self.post("export_review_release")
+        # More than one portal user has the identity, case aside.
+        other = create_user("other")
+        CloudIdentity.objects.filter(user=other).update(
+            email="Member@cloud.example.com"
+        )
+        with patch(
+            "environment.api.deny_export",
+            return_value=api_answer(200, self.staff_record("denied")),
+        ):
+            self.post("export_review_deny", {"deny_reason": "policy"})
+        # A review the API refused.
+        CloudIdentity.objects.filter(user=other).delete()
+        with patch(
+            "environment.api.deny_export",
+            return_value=api_answer(409, {"error": "not_pending", "state": "denied"}),
+        ):
+            self.post("export_review_deny", {"deny_reason": "policy"})
+        self.assertEqual(mail.outbox, [])
+        # An account without an address is told in the portal only.
+        type(member).objects.filter(pk=member.pk).update(email="")
+        with patch(
+            "environment.api.deny_export",
+            return_value=api_answer(200, self.staff_record("denied")),
+        ):
+            self.post("export_review_deny", {"deny_reason": "policy"})
+        self.assertEqual(len(self.told(member)), 2)
+        self.assertEqual(mail.outbox, [])
+
+    @override_settings(
+        EMAIL_BACKEND="environment.tests.test_export_release_hold.RefusingEmailBackend"
+    )
+    def test_an_email_that_fails_does_not_fail_the_review(self):
+        member = create_user("member")
+        with patch(
+            "environment.api.release_export",
+            return_value=api_answer(200, self.staff_record("released")),
+        ), self.assertLogs("environment.export_requests", level="WARNING") as logs:
+            response = self.post("export_review_release")
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(any(text.startswith("Released.") for text in shown(response)))
+        # The requester is still told in the portal.
+        (message,) = self.told(member)
+        self.assertIn('Your download request for "model.pt" was released.', message)
+        self.assertEqual(
+            logs.output,
+            [
+                "WARNING:environment.export_requests:Export decision e-mail not "
+                "sent: SMTPRecipientsRefused"
+            ],
+        )
+
+    def test_the_email_is_sent_when_the_notification_fails(self):
+        create_user("member")
+        with patch(
+            "environment.api.release_export",
+            return_value=api_answer(200, self.staff_record("released")),
+        ), patch(
+            "environment.export_requests._notify", side_effect=RuntimeError("down")
+        ), self.assertLogs(
+            "environment.export_requests", level="WARNING"
+        ):
+            response = self.post("export_review_release")
+        self.assertTrue(any(text.startswith("Released.") for text in shown(response)))
+        message, _ = self.emailed()
+        self.assertEqual(message.to, ["member@example.com"])
+
+    def test_a_file_name_cannot_add_a_header_to_the_email(self):
+        create_user("member")
+        crafted = "model.pt\r\nBcc: other@example.org\n\nGet it at\x00\u2028here"
+        with patch(
+            "environment.api.release_export",
+            return_value=api_answer(
+                200, self.staff_record("released", filename=crafted)
+            ),
+        ):
+            self.post("export_review_release")
+        message, _ = self.emailed()
+        self.assertEqual(
+            message.subject,
+            f"{settings.SITE_NAME} Download Request Released: model.pt Bcc: "
+            "other@example.org Get it at here",
+        )
+        sent = message.message()
+        self.assertIsNone(sent["Bcc"])
+        self.assertEqual(sent["To"], "member@example.com")
+        self.assertEqual(message.recipients(), ["member@example.com"])
+        self.assertNotIn("\nBcc:", message.body)
+        # A long name is cut short in the subject.
+        mail.outbox.clear()
+        with patch(
+            "environment.api.release_export",
+            return_value=api_answer(
+                200,
+                self.staff_record(
+                    "released", export_id=OTHER_EXPORT_ID, filename="m" * 400
+                ),
+            ),
+        ):
+            self.post("export_review_release")
+        message, _ = self.emailed()
+        self.assertTrue(message.subject.endswith(": " + "m" * 100))
 
     def test_inspect(self):
         with patch(
