@@ -60,6 +60,21 @@ STATE_LABELS = {
     "expired": "Expired",
 }
 
+# The colour of a state's badge on the requester's page, where the states are
+# mixed: green when the file may be taken, amber while it waits, red when it
+# was not released, grey when nothing more will happen.
+STATE_TONES = {
+    "checking": "info",
+    "pending_release": "warning",
+    "allowed": "success",
+    "reissued": "success",
+    "released": "success",
+    "denied": "danger",
+    "refused": "danger",
+    "expired": "secondary",
+}
+STATE_TONE_DEFAULT = "secondary"
+
 # What a refused request's `error` means: a refused file, a limit, a check
 # that could not run, or the service being unavailable.
 REFUSED_LABELS = {
@@ -467,6 +482,11 @@ def state_label(record: ExportRequest) -> str:
     return STATE_LABELS.get(record.state, record.state or "Unknown")
 
 
+def state_badge(record: ExportRequest) -> str:
+    """The badge class for a request's state, for a page that lists several."""
+    return f"badge-{STATE_TONES.get(record.state, STATE_TONE_DEFAULT)}"
+
+
 def is_limit_refusal(record: ExportRequest) -> bool:
     """Not accepted because of a limit (asking again later can work)."""
     return record.state == "refused" and record.error in EXPORT_LIMIT_CODES
@@ -608,6 +628,7 @@ def describe(record: ExportRequest) -> dict:
     return {
         "record": record,
         "state_label": state_label(record),
+        "state_badge": state_badge(record),
         "size_text": format_byte_size(record.size),
         "message": status_message(record),
         "deny_text": (

@@ -5,6 +5,20 @@
 {% block local_css %}
 <link rel="stylesheet" type="text/css" href="{% static 'environment/css/environment-base.css' %}">
 <link rel="stylesheet" type="text/css" href="{% static 'environment/css/management_views.css' %}">
+<style>
+  /* Bootstrap 4.1 has no word-break utility, and object paths are long
+     single words. */
+  #export-requests .export-path { display: block; max-width: 26rem; }
+  #export-requests .export-name { overflow-wrap: break-word; word-break: break-word; }
+  #export-requests td, #export-requests th { vertical-align: top; }
+  /* .sr-only is positioned absolutely: give it a containing block here, or it
+     escapes the scrolling box and widens the page again. */
+  #export-requests th { position: relative; }
+  #export-requests .export-state-notes { max-width: 34rem; }
+  /* The theme paints every badge's text white, which on the amber badge is
+     all but unreadable; put Bootstrap's own dark text back, here only. */
+  #export-requests .badge-warning { color: #212529; }
+</style>
 {% endblock %}
 
 {% block local_js_bottom %}
@@ -40,64 +54,69 @@
   {% elif not requests %}
     <p class="text-muted" id="no-export-requests">You have no {% if limited_count and not show_all %}other {% endif %}download requests.</p>
   {% else %}
-    <table class="table table-sm" id="export-requests">
-      <thead>
-        <tr>
-          <th>File</th>
-          <th>Bucket</th>
-          <th>Size</th>
-          <th>Requested</th>
-          <th>State</th>
-          <th></th>
-        </tr>
-      </thead>
-      <tbody>
-      {% for item in requests %}
-        <tr{% if item.record.state == "checking" %} data-export-status-url="{% url 'shared_bucket_export_status' export_id=item.record.export_id %}"{% endif %}>
-          <td>{{ item.record.object_name|default:item.record.filename }}</td>
-          <td>{{ item.record.bucket_name }}</td>
-          <td>{{ item.size_text }}</td>
-          <td>{{ item.record.requested_at|date:"j M Y, H:i"|default:"" }}</td>
-          <td>
-            {{ item.state_label }}
-            {% if item.record.state == "pending_release" and item.record.hold_expires_at %}
-              <br><small class="text-muted">Expires {{ item.record.hold_expires_at|date:"j M Y" }} if not reviewed</small>
-            {% endif %}
-            {% if item.record.reviewed_at %}
-              <br><small class="text-muted">Reviewed {{ item.record.reviewed_at|date:"j M Y, H:i" }}</small>
-            {% endif %}
-            {% if item.record.state == "checking" or item.record.state == "refused" or item.record.state == "expired" %}
-              <br><small>{{ item.message }}</small>
-            {% endif %}
-            {% if item.deny_text %}
-              <br><small>Reason: {{ item.deny_text }}</small>
-            {% endif %}
-            {% if item.record.state == "denied" and item.record.deny_note %}
-              <br><small>Reviewer's note: {{ item.record.deny_note }}</small>
-            {% endif %}
-            {% if item.record.state == "released" and item.record.link_window_ends_at %}
-              <br><small class="text-muted">Get the link by {{ item.record.link_window_ends_at|date:"j M Y" }}</small>
-            {% endif %}
-            {% if item.guidance == "r_training_data" %}
-              <details>
-                <summary><small>How to remove the data from an R model</small></summary>
-                {% include "environment/_export_r_guidance.html" %}
-              </details>
-            {% endif %}
-          </td>
-          <td>
-            {% if item.record.state == "released" %}
-              <form method="post" action="{% url 'shared_bucket_export_link' export_id=item.record.export_id %}">
-                {% csrf_token %}
-                <button type="submit" class="btn btn-sm btn-primary">Get download link</button>
-              </form>
-            {% endif %}
-          </td>
-        </tr>
-      {% endfor %}
-      </tbody>
-    </table>
-    {% if requests|length >= 200 %}<p class="text-muted">Only the latest 200 requests are shown.</p>{% endif %}
+    <div class="table-responsive">
+      <table class="table table-sm" id="export-requests">
+        <thead>
+          <tr>
+            <th scope="col">File</th>
+            <th scope="col">Size</th>
+            <th scope="col">Requested</th>
+            <th scope="col">State</th>
+            <th scope="col"><span class="sr-only">Download</span></th>
+          </tr>
+        </thead>
+        <tbody>
+        {% for item in requests %}
+          <tr{% if item.record.state == "checking" %} data-export-status-url="{% url 'shared_bucket_export_status' export_id=item.record.export_id %}"{% endif %}>
+            <td>
+              <strong class="export-name">{{ item.record.filename|default:item.record.object_name }}</strong>
+              <small class="text-muted text-truncate export-path" title="{{ item.record.bucket_name }}/{{ item.record.object_name }}">{{ item.record.bucket_name }}/{{ item.record.object_name }}</small>
+            </td>
+            <td class="text-nowrap">{{ item.size_text }}</td>
+            <td class="text-nowrap">{{ item.record.requested_at|date:"j M Y, H:i"|default:"" }}</td>
+            <td>
+              <span class="badge {{ item.state_badge }}">{{ item.state_label }}</span>
+              <div class="export-state-notes">
+                {% if item.record.state == "pending_release" and item.record.hold_expires_at %}
+                  <small class="text-muted d-block">Expires {{ item.record.hold_expires_at|date:"j M Y" }} if not reviewed</small>
+                {% endif %}
+                {% if item.record.reviewed_at %}
+                  <small class="text-muted d-block">Reviewed {{ item.record.reviewed_at|date:"j M Y, H:i" }}</small>
+                {% endif %}
+                {% if item.record.state == "checking" or item.record.state == "refused" or item.record.state == "expired" %}
+                  <small class="d-block">{{ item.message }}</small>
+                {% endif %}
+                {% if item.deny_text %}
+                  <small class="d-block">Reason: {{ item.deny_text }}</small>
+                {% endif %}
+                {% if item.record.state == "denied" and item.record.deny_note %}
+                  <small class="d-block">Reviewer's note: {{ item.record.deny_note }}</small>
+                {% endif %}
+                {% if item.record.state == "released" and item.record.link_window_ends_at %}
+                  <small class="text-muted d-block">Get the link by {{ item.record.link_window_ends_at|date:"j M Y" }}</small>
+                {% endif %}
+                {% if item.guidance == "r_training_data" %}
+                  <details class="mt-1">
+                    <summary><small>How to remove the data from an R model</small></summary>
+                    {% include "environment/_export_r_guidance.html" %}
+                  </details>
+                {% endif %}
+              </div>
+            </td>
+            <td class="text-right">
+              {% if item.record.state == "released" %}
+                <form method="post" action="{% url 'shared_bucket_export_link' export_id=item.record.export_id %}">
+                  {% csrf_token %}
+                  <button type="submit" class="btn btn-sm btn-primary text-nowrap">Get download link</button>
+                </form>
+              {% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% if requests|length >= 200 %}<p class="text-muted small">Only the latest 200 requests are shown.</p>{% endif %}
   {% endif %}
   <a href="{% url 'research_environments' %}" class="btn btn-secondary mt-2">Back to Environments</a>
 </div>

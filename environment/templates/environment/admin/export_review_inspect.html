@@ -11,7 +11,7 @@
       after that, inspect again for a new link. Every link issued is recorded in the request's action log.
     </p>
     {% include "environment/_export_link_details.html" %}
-    <a href="{% url 'export_review_detail' export_id=export_id %}">Back to the request</a>
+    <a class="btn btn-secondary mt-3" href="{% url 'export_review_detail' export_id=export_id %}">Back to the request</a>
   </div>
 </div>
 {% endblock %}

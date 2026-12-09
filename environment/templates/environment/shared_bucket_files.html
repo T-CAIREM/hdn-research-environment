@@ -28,7 +28,7 @@
       </p>
     {% endif %}
     {% include "environment/_shared_bucket_download_help.html" %}
-    <div id="export-message" class="alert alert-danger" role="alert" style="display: none;"></div>
+    <div id="export-message" class="alert alert-danger mt-2" role="alert" style="display: none;"></div>
     <div id="export-guidance-r_training_data" class="alert alert-light" hidden>
       {% include "environment/_export_r_guidance.html" %}
     </div>
@@ -39,7 +39,12 @@
         <col class="files-panel-name"></col>
         <col class="files-panel-size"></col>
         <col class="files-panel-date"></col>
-        {% if export_enabled %}<col class="files-panel-download"></col>{% endif %}
+        {% comment %}
+          The theme sizes the other columns and gives the name column the rest;
+          without a width of its own this one collapses and the Download button
+          wraps one letter per line.
+        {% endcomment %}
+        {% if export_enabled %}<col class="files-panel-download" style="width: 11em;"></col>{% endif %}
         {% if can_write %}<col class="files-panel-checkbox"></col>{% endif %}
         <thead>
           <tr>

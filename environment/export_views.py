@@ -168,8 +168,10 @@ def export_review_detail(request, export_id):
         "environment/admin/export_review_detail.html",
         {
             "request_info": export_requests.describe(record),
-            "release_form": ExportReleaseForm(),
-            "deny_form": ExportDenyForm(),
+            # Both forms have a `note` field: give each its own element ids so
+            # the labels point at the right box.
+            "release_form": ExportReleaseForm(auto_id="id_release_%s"),
+            "deny_form": ExportDenyForm(auto_id="id_deny_%s"),
             "deny_labels": dict(export_requests.DENY_REASONS),
         },
     )

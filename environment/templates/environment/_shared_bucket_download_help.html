@@ -13,9 +13,11 @@
     <p class="mb-1">
       Accepted formats: {{ export_formats }}. Up to {{ export_max_size }} per file.
       {% if export_held %}Every file of an accepted type is held for a staff reviewer, who decides whether it may leave the platform; a download link is issued only once it is released.{% endif %}
+    </p>
+    <p class="mb-2">
       <a href="{% url 'shared_bucket_export_requests' %}">Your download requests</a>
     </p>
-    <details>
+    <details class="mb-0">
       <summary>What happens when I download, and why might a download be refused?</summary>
       <ul class="mb-0 mt-1">
         <li>Each file is checked before the download starts: its type must be one of the accepted formats and it must be within the size limit.</li>

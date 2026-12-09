@@ -2,7 +2,7 @@
   A download link with its lifetime and checksums. Expects link (ExportLink),
   size_text, lifetime_text and expires_at (services/export_requests.describe_link).
 {% endcomment %}
-<dl class="row" id="export-link-details">
+<dl class="row mb-3" id="export-link-details">
   {% if link.filename %}<dt class="col-sm-3">File</dt><dd class="col-sm-9">{{ link.filename }}</dd>{% endif %}
   {% if size_text %}<dt class="col-sm-3">Size</dt><dd class="col-sm-9">{{ size_text }}</dd>{% endif %}
   <dt class="col-sm-3">Link valid</dt>
@@ -16,7 +16,7 @@
 <p>
   <a class="btn btn-primary" id="export-link-download" href="{{ link.signed_url }}" rel="noreferrer noopener">Download</a>
 </p>
-<div class="form-group">
+<div class="form-group mb-0">
   <label for="export-link-url">Link for a download tool</label>
   <input id="export-link-url" class="form-control" type="text" readonly value="{{ link.signed_url }}">
 </div>

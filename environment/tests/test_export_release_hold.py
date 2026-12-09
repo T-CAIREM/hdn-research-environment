@@ -473,12 +473,14 @@ class StaffReviewTestCase(TestCase):
         content = response.content.decode()
         self.assertIn("member@cloud.example.com", content)
         self.assertIn("123456", content)
-        self.assertIn("text 10 / 81920 bytes", content)
-        self.assertIn("released 1", content)
         self.assertNotIn("<script>alert(1)</script>", content)
         self.assertIn(
             reverse("export_review_detail", kwargs={"export_id": EXPORT_ID}), content
         )
+        # The check figures and the requester's history are on the request
+        # page, not in the queue: they made every row several lines tall.
+        self.assertNotIn("text budget", content)
+        self.assertNotIn("Requester history", content)
 
     def test_not_on_the_staff_list(self):
         with patch(
@@ -1010,7 +1012,11 @@ class StaffReviewTestCase(TestCase):
             content = self.client.get(reverse("export_review_queue")).content.decode()
         self.assertEqual(content.count("Partly checked"), 1)
         self.assertEqual(content.count("Checked in full"), 1)
-        self.assertIn("Requester history (30 days)", content)
+        # The figures behind the badge are on the request page.
+        self.assertIn(
+            "Requester history (30 days)",
+            self.detail_with({"fully_checked": True}),
+        )
 
     def test_action_log_in_words(self):
         content = self.detail_with(
@@ -1980,8 +1986,8 @@ class AdvisoryCheckTestCase(TestCase):
             self.assertIn('id="export-review-record"', content)
             self.assertNotIn('id="export-review-load-warning"', content)
         content = self.queue([self.staff_record()])
-        self.assertIn("<th>Check</th>", content)
-        self.assertNotIn("badge-warning", content)
+        self.assertIn(">Check</th>", content)
+        self.assertNotIn('class="badge badge-warning"', content)
 
     def test_each_finding_has_its_own_words(self):
         for finding, (label, message) in FINDINGS.items():
@@ -2195,3 +2201,184 @@ class RequesterCopyTestCase(TestCase):
         # Only the R file: the help is about an R model.
         self.assertEqual(content.count("How to remove the data from an R model"), 1)
         self.assertIn("a file that holds data is not released", content)
+
+
+@skipIf(
+    not settings.ENABLE_CLOUD_RESEARCH_ENVIRONMENTS,
+    "Research environments are disabled",
+)
+class ExportPageLayoutTestCase(TestCase):
+    """The pages of the workflow have to be usable in the console card and on
+    a narrow window: wide tables scroll inside their own box, long paths and
+    addresses are allowed to break, and the two decision forms are separate
+    controls with labels of their own."""
+
+    def setUp(self):
+        self.staff = create_user("reviewer")
+        self.staff.user_permissions.add(
+            Permission.objects.get(
+                content_type__app_label="environment",
+                codename="review_model_exports",
+            )
+        )
+        self.member = create_user("member")
+        cache.clear()
+
+    def staff_record(self, **extra):
+        data = record(
+            user_email="member@cloud.example.com",
+            workspace_project_number="123456",
+            object_name="a/very/long/path/that/would/force/the/table/wide/model.pt",
+        )
+        data.update(extra)
+        return data
+
+    def queue(self, records=None):
+        self.client.force_login(self.staff)
+        with patch(
+            "environment.api.list_export_reviews",
+            return_value=api_answer(200, {"exports": records or [self.staff_record()]}),
+        ):
+            return self.client.get(reverse("export_review_queue")).content.decode()
+
+    def detail(self, **extra):
+        self.client.force_login(self.staff)
+        with patch(
+            "environment.api.get_export_review",
+            return_value=api_answer(200, self.staff_record(**extra)),
+        ):
+            return self.client.get(
+                reverse("export_review_detail", kwargs={"export_id": EXPORT_ID})
+            ).content.decode()
+
+    def requests_page(self, records):
+        self.client.force_login(self.member)
+        with patch(
+            "environment.api.list_export_requests",
+            return_value=api_answer(200, {"exports": records}),
+        ):
+            return self.client.get(
+                reverse("shared_bucket_export_requests")
+            ).content.decode()
+
+    def test_every_table_scrolls_inside_its_own_box(self):
+        # Without this the queue pushed the whole console page sideways.
+        for content, table in (
+            (self.queue(), 'id="export-review-queue"'),
+            (
+                self.detail(
+                    actions=[
+                        {
+                            "action": "inspect",
+                            "actor": "r@cloud.example.com",
+                            "at": None,
+                        }
+                    ]
+                ),
+                'id="export-review-actions"',
+            ),
+            (self.requests_page([record()]), 'id="export-requests"'),
+        ):
+            self.assertLess(
+                content.index('class="table-responsive"'),
+                content.index(table),
+                table,
+            )
+
+    def test_the_queue_names_the_file_and_keeps_its_path(self):
+        content = self.queue()
+        # The name stands on its own; bucket and path stay, in the title too,
+        # so a truncated path can still be read in full.
+        self.assertIn('<strong class="export-name">model.pt</strong>', content)
+        self.assertIn(
+            'title="bucket-own/a/very/long/path/that/would/force/the/table/wide/'
+            'model.pt"',
+            content,
+        )
+        # Dates and sizes are not broken across lines.
+        self.assertIn('<td class="text-nowrap">', content)
+
+    def test_the_two_decision_forms_have_separate_fields(self):
+        content = self.detail()
+        # Both forms have a `note`; one set of ids would point both labels at
+        # the same box.
+        self.assertIn('id="id_release_note"', content)
+        self.assertIn('id="id_deny_note"', content)
+        self.assertNotIn('id="id_note"', content)
+        self.assertIn('for="id_release_note"', content)
+        self.assertIn('for="id_deny_note"', content)
+        # The field names the view reads are unchanged.
+        self.assertIn('name="note"', content)
+        self.assertIn('name="requester_note"', content)
+        self.assertIn('name="deny_reason"', content)
+        # Help text no longer outsizes the labels it belongs to.
+        self.assertIn(
+            '<small class="form-text text-muted">Up to 1,000 characters.</small>',
+            content,
+        )
+        self.assertNotIn("helptext", content)
+
+    def test_the_request_page_is_in_sections(self):
+        content = self.detail()
+        for heading in (
+            "What the automatic check found",
+            "What was asked",
+            "Inspect the file",
+            "Decide",
+            "Actions",
+        ):
+            self.assertIn(heading, content)
+        # Deciding comes after reading the record and inspecting the file.
+        self.assertLess(
+            content.index('id="export-inspect-form"'),
+            content.index('id="export-release-form"'),
+        )
+
+    def test_the_requesters_states_carry_a_colour(self):
+        content = self.requests_page(
+            [
+                record("pending_release"),
+                record("released", export_id=OTHER_EXPORT_ID),
+                record("denied", deny_reason="policy", reviewed_at=None),
+                record("expired"),
+                record("checking"),
+            ]
+        )
+        for badge in (
+            "badge badge-warning",
+            "badge badge-success",
+            "badge badge-danger",
+            "badge badge-secondary",
+            "badge badge-info",
+        ):
+            self.assertIn(badge, content)
+        self.assertEqual(
+            export_requests.describe(export_requests._record(record("refused")))[
+                "state_badge"
+            ],
+            "badge-danger",
+        )
+        # A state the portal does not know is still shown, without a colour
+        # that claims anything.
+        self.assertEqual(
+            export_requests.describe(export_requests._record(record("brand_new")))[
+                "state_badge"
+            ],
+            "badge-secondary",
+        )
+
+    def test_the_download_column_has_a_width_of_its_own(self):
+        # The theme gives the name column all the room that is left, so an
+        # unsized column collapses and its button wraps one letter per line.
+        content = render_to_string(
+            "environment/shared_bucket_files.html",
+            {
+                "export_enabled": True,
+                "can_write": False,
+                "shared_bucket_name": "bucket-own",
+                "bucket_content": [],
+            },
+        )
+        self.assertIn(
+            '<col class="files-panel-download" style="width: 11em;">', content
+        )
