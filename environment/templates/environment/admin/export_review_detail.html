@@ -72,11 +72,11 @@
         {% if record.review_note %}<dt class="col-sm-3">Internal note</dt><dd class="col-sm-9">{{ record.review_note }}</dd>{% endif %}
         <dt class="col-sm-3">Checks</dt>
         <dd class="col-sm-9">
-          {% for label, value in request_info.check_facts %}{{ label }}: {{ value }}{% if not forloop.last %}; {% endif %}{% endfor %}
+          {% for label, value in request_info.check_facts %}{{ label }}: {{ value }}{% if not forloop.last %}; {% endif %}{% empty %}<span class="text-muted">Not reported</span>{% endfor %}
         </dd>
         <dt class="col-sm-3">Requester history (30 days)</dt>
         <dd class="col-sm-9">
-          {% for key, value in record.history.items %}{{ key }}: {{ value }}{% if not forloop.last %}; {% endif %}{% endfor %}
+          {% for label, value in request_info.history_facts %}{{ label }} {{ value }}{% if not forloop.last %} &middot; {% endif %}{% empty %}<span class="text-muted">Not reported</span>{% endfor %}
         </dd>
       </dl>
 

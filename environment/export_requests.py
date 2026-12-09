@@ -75,6 +75,20 @@ STATE_TONES = {
 }
 STATE_TONE_DEFAULT = "secondary"
 
+# The requester's last 30 days, counted by state: the API's keys in the order
+# a request passes through them, named as the rest of the pages name them. A
+# key we do not know is still shown, under its own name.
+HISTORY_LABELS = (
+    ("checking", "Being checked"),
+    ("pending_release", "Waiting"),
+    ("released", "Released"),
+    ("allowed", "Link issued"),
+    ("reissued", "Link issued again"),
+    ("denied", "Not released"),
+    ("refused", "Refused"),
+    ("expired", "Expired"),
+)
+
 # What a refused request's `error` means: a refused file, a limit, a check
 # that could not run, or the service being unavailable.
 REFUSED_LABELS = {
@@ -487,6 +501,15 @@ def state_badge(record: ExportRequest) -> str:
     return f"badge-{STATE_TONES.get(record.state, STATE_TONE_DEFAULT)}"
 
 
+def history_facts(record: ExportRequest) -> List[tuple]:
+    """The requester's 30-day counts, named and in order. Keys the API adds
+    later are kept, after the ones we know, so nothing is hidden."""
+    history = record.history if isinstance(record.history, dict) else {}
+    named = [(label, history[key]) for key, label in HISTORY_LABELS if key in history]
+    known = {key for key, _label in HISTORY_LABELS}
+    return named + [(key, value) for key, value in history.items() if key not in known]
+
+
 def is_limit_refusal(record: ExportRequest) -> bool:
     """Not accepted because of a limit (asking again later can work)."""
     return record.state == "refused" and record.error in EXPORT_LIMIT_CODES
@@ -645,6 +668,7 @@ def describe(record: ExportRequest) -> dict:
             if isinstance(record.check_summary, dict)
             and isinstance(record.check_summary.get(key), (str, int, float, bool))
         ],
+        "history_facts": history_facts(record),
         "actions": [
             dict(action, label=ACTION_LABELS.get(action["action"], action["action"]))
             for action in record.actions or []

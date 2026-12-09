@@ -9,16 +9,20 @@
      escapes the scrolling box and widens the page again. */
   #export-review-queue th { position: relative; }
   /* Bootstrap 4.1 has no word-break utility, and the console card is narrower
-     than the page: without these the long object path and the requester's
-     address force the table wider than the card. */
-  #export-review-queue .export-path { display: block; max-width: 16rem; }
-  #export-review-queue .export-requester { display: inline-block; min-width: 10rem; max-width: 16rem; overflow-wrap: break-word; word-break: break-word; }
-  #export-review-queue .export-name { overflow-wrap: break-word; word-break: break-word; }
+     than the page (942 px at 1512, 646 px at 1024): without these the long
+     object path, the requester's address and the longest check label force
+     the table wider than the card. Every cap below is chosen so that the six
+     columns together stay inside 942 px with the worst-case labels. */
+  #export-review-queue .export-name { display: block; max-width: 13rem; overflow-wrap: break-word; word-break: break-word; }
+  #export-review-queue .export-path { display: block; max-width: 13rem; }
+  #export-review-queue .export-requester { display: inline-block; min-width: 9rem; max-width: 15rem; overflow-wrap: break-word; word-break: break-word; }
+  /* The longest label ("Content does not match the type") wraps rather than
+     widening the column. */
+  #export-review-queue .export-check .badge { white-space: normal; text-align: left; max-width: 8.5rem; }
   /* The theme paints every badge's text white, which on the amber badge is
      all but unreadable; put Bootstrap's own dark text back, here only. */
   #export-review-queue .badge-warning { color: #212529; }
-  /* Enough room for the longest state in two lines rather than four. */
-  #export-review-queue .export-state { min-width: 13rem; max-width: 16rem; }
+  #export-review-queue .export-state { min-width: 10rem; max-width: 12rem; }
 </style>
 {% endblock %}
 
@@ -61,7 +65,8 @@
           {% for item in requests %}
             <tr>
               <td>
-                <strong class="export-name">{{ item.record.filename|default:item.record.object_name }}</strong>
+                {# The name is the way into the request: the button at the far right can be scrolled out of sight, this cannot. #}
+                <a class="export-name font-weight-bold" href="{% url 'export_review_detail' export_id=item.record.export_id %}">{{ item.record.filename|default:item.record.object_name }}</a>
                 <small class="text-muted text-truncate export-path" title="{{ item.record.bucket_name }}/{{ item.record.object_name }}">{{ item.record.bucket_name }}/{{ item.record.object_name }}</small>
               </td>
               <td>
@@ -74,7 +79,7 @@
                 {{ item.size_text }}
                 {% if item.record.format %}<small class="text-muted d-block">{{ item.record.format }}</small>{% endif %}
               </td>
-              <td class="text-nowrap">
+              <td class="export-check">
                 {% with check=item.check %}
                   {% if check.label %}<div><span class="badge {{ check.badge }}">{{ check.label }}</span></div>{% endif %}
                   {% if check.runs_code_on_load %}<div><span class="badge badge-danger">Runs code on load</span></div>{% endif %}
@@ -90,10 +95,8 @@
               <td class="export-state">
                 {{ item.state_label }}
                 {% if item.record.state_changed_at %}
-                  <small class="text-muted d-block">{% if state == "pending_release" %}Waiting since{% else %}In this state since{% endif %} {{ item.record.state_changed_at|date:"j M Y, H:i" }} ({{ item.record.state_changed_at|timesince }} ago)</small>
-                {% endif %}
-                {% if item.record.requested_at %}
-                  <small class="text-muted d-block">Requested {{ item.record.requested_at|date:"j M Y" }}</small>
+                  <small class="text-muted d-block">{% if state == "pending_release" %}Waiting since{% else %}In this state since{% endif %} {{ item.record.state_changed_at|date:"j M Y, H:i" }}</small>
+                  <small class="text-muted d-block">{{ item.record.state_changed_at|timesince }} ago</small>
                 {% endif %}
                 {% if item.record.hold_expires_at %}
                   <small class="text-muted d-block">Expires {{ item.record.hold_expires_at|date:"j M Y" }}</small>
@@ -106,8 +109,8 @@
         </table>
       </div>
       <p class="text-muted small mt-2 mb-0">
-        The file's full path is in the tooltip. How much of each file the automatic checks read, and the requester's
-        30-day history, are on the request page.
+        The file name opens the request. Its full path is in the tooltip; when the file was asked for, how much of it
+        the automatic checks read, and the requester's 30-day history, are on the request page.
       </p>
     {% endif %}
     <nav aria-label="Pages" class="mt-3">

@@ -2287,9 +2287,16 @@ class ExportPageLayoutTestCase(TestCase):
 
     def test_the_queue_names_the_file_and_keeps_its_path(self):
         content = self.queue()
-        # The name stands on its own; bucket and path stay, in the title too,
-        # so a truncated path can still be read in full.
-        self.assertIn('<strong class="export-name">model.pt</strong>', content)
+        # The name stands on its own and is the way into the request: the
+        # button at the far right can be scrolled out of sight in the box.
+        detail = reverse("export_review_detail", kwargs={"export_id": EXPORT_ID})
+        self.assertIn(
+            f'<a class="export-name font-weight-bold" href="{detail}">model.pt</a>',
+            content,
+        )
+        self.assertEqual(content.count(f'href="{detail}"'), 2)
+        # Bucket and path stay, in the title too, so a truncated path can
+        # still be read in full.
         self.assertIn(
             'title="bucket-own/a/very/long/path/that/would/force/the/table/wide/'
             'model.pt"',
@@ -2297,6 +2304,10 @@ class ExportPageLayoutTestCase(TestCase):
         )
         # Dates and sizes are not broken across lines.
         self.assertIn('<td class="text-nowrap">', content)
+        # The check labels are long enough to widen the table past the card:
+        # they wrap instead.
+        self.assertIn('<td class="export-check">', content)
+        self.assertIn(".export-check .badge { white-space: normal;", content)
 
     def test_the_two_decision_forms_have_separate_fields(self):
         content = self.detail()
@@ -2381,4 +2392,39 @@ class ExportPageLayoutTestCase(TestCase):
         )
         self.assertIn(
             '<col class="files-panel-download" style="width: 11em;">', content
+        )
+
+    def test_the_record_says_so_when_there_are_no_check_figures(self):
+        # With a finding the API sends no check summary at all; the row used
+        # to render empty and collapse onto the next one.
+        content = self.detail(check_summary=None)
+        self.assertIn("Checks</dt>", content)
+        self.assertIn('<span class="text-muted">Not reported</span>', content)
+        content = self.detail(check_summary={"text_bytes": 10, "text_budget": 81920})
+        self.assertIn("text bytes: 10; text budget: 81920", content)
+
+    def test_the_requesters_history_is_named_and_ordered(self):
+        content = self.detail(
+            history={
+                "refused": 55,
+                "allowed": 0,
+                "denied": 21,
+                "released": 1,
+                "pending_release": 3,
+                "expired": 0,
+                "something_new": 2,
+            }
+        )
+        # The API's keys, named as the rest of the pages name them, in the
+        # order a request passes through them.
+        self.assertIn(
+            "Waiting 3 &middot; Released 1 &middot; Link issued 0 &middot; "
+            "Not released 21 &middot; Refused 55 &middot; Expired 0 &middot; "
+            "something_new 2",
+            content,
+        )
+        self.assertNotIn("pending_release:", content)
+        # Nothing to count: say so rather than leave the row empty.
+        self.assertIn(
+            '<span class="text-muted">Not reported</span>', self.detail(history=None)
         )
