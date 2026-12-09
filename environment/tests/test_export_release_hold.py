@@ -16,7 +16,7 @@ from django.urls import reverse
 
 import environment.export_requests as export_requests
 from environment.entities import ExportHeld, ExportSettings
-from environment.models import ExportRequestNotice
+from environment.models import CloudIdentity, ExportRequestNotice
 from environment.services import (
     EXPORT_SETTINGS_CACHE_KEY,
     _parse_export_settings,
@@ -601,6 +601,119 @@ class StaffReviewTestCase(TestCase):
         ):
             response = self.post("export_review_deny", {"deny_reason": "other"})
         self.assertIn("Choose one of the listed reasons.", shown(response))
+
+    def told(self, user):
+        return list(
+            Notification.objects.filter(recipient=user).values_list(
+                "message", flat=True
+            )
+        )
+
+    def test_release_tells_the_requester_at_once(self):
+        member = create_user("member")
+        released = self.staff_record("released", user_email="Member@Cloud.Example.com")
+        with patch(
+            "environment.api.release_export", return_value=api_answer(200, released)
+        ):
+            response = self.post("export_review_release")
+            # Done twice, the requester is told once.
+            self.post("export_review_release")
+        self.assertTrue(any(text.startswith("Released.") for text in shown(response)))
+        (message,) = self.told(member)
+        self.assertIn('Your download request for "model.pt" was released.', message)
+        self.assertEqual(
+            Notification.objects.get(recipient=member).url,
+            reverse("shared_bucket_export_requests"),
+        )
+        self.assertEqual(self.told(self.staff), [])
+        # Their own pages do not tell them again.
+        export_requests.notify_decisions(member, [export_requests._record(released)])
+        self.assertEqual(len(self.told(member)), 1)
+
+    def test_deny_tells_the_requester_the_reason_and_note(self):
+        member = create_user("member")
+        with patch(
+            "environment.api.deny_export",
+            return_value=api_answer(
+                200,
+                self.staff_record(
+                    "denied",
+                    deny_reason="contains_data",
+                    deny_note="Remove the embedded table.",
+                    review_note="seen rows of data",
+                ),
+            ),
+        ):
+            self.post(
+                "export_review_deny",
+                {
+                    "deny_reason": "contains_data",
+                    "note": "seen rows of data",
+                    "requester_note": "Remove the embedded table.",
+                },
+            )
+        (message,) = self.told(member)
+        self.assertIn("was not released: the file contains data.", message)
+        self.assertIn('Reviewer\'s note: "Remove the embedded table."', message)
+        self.assertNotIn("seen rows of data", message)
+
+    def test_a_requester_not_found_is_told_by_their_own_pages(self):
+        # No portal user has the record's identity.
+        with patch(
+            "environment.api.release_export",
+            return_value=api_answer(200, self.staff_record("released")),
+        ):
+            response = self.post("export_review_release")
+        self.assertTrue(any(text.startswith("Released.") for text in shown(response)))
+        # More than one has it, case aside.
+        member = create_user("member")
+        other = create_user("other")
+        CloudIdentity.objects.filter(user=other).update(
+            email="Member@cloud.example.com"
+        )
+        # The answer does not name the requester, or is not a decision.
+        for answer in (
+            self.staff_record("released"),
+            self.staff_record("released", user_email=None),
+            self.staff_record("pending_release"),
+        ):
+            with patch(
+                "environment.api.release_export", return_value=api_answer(200, answer)
+            ):
+                response = self.post("export_review_release")
+            self.assertTrue(
+                any(text.startswith("Released.") for text in shown(response))
+            )
+        # A review the API refused tells nobody.
+        with patch(
+            "environment.api.deny_export",
+            return_value=api_answer(409, {"error": "not_pending", "state": "denied"}),
+        ):
+            self.post("export_review_deny", {"deny_reason": "policy"})
+        self.assertEqual(Notification.objects.count(), 0)
+        self.assertEqual(ExportRequestNotice.objects.count(), 0)
+        # The requester's own pages still tell them.
+        export_requests.notify_decisions(
+            member, [export_requests._record(self.staff_record("released"))]
+        )
+        self.assertEqual(len(self.told(member)), 1)
+
+    def test_a_notification_that_fails_does_not_fail_the_review(self):
+        member = create_user("member")
+        with patch(
+            "environment.api.release_export",
+            return_value=api_answer(200, self.staff_record("released")),
+        ), patch(
+            "environment.export_requests._notify", side_effect=RuntimeError("down")
+        ), self.assertLogs(
+            "environment.export_requests", level="WARNING"
+        ) as logs:
+            response = self.post("export_review_release")
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(any(text.startswith("Released.") for text in shown(response)))
+        self.assertEqual([entry.levelname for entry in logs.records], ["WARNING"])
+        self.assertNotIn(member.cloud_identity.email, "\n".join(logs.output).lower())
+        self.assertEqual(self.told(member), [])
 
     def test_inspect(self):
         with patch(

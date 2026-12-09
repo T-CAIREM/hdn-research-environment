@@ -26,7 +26,7 @@ from django.utils.timezone import now
 
 from environment import api
 from environment.entities import ExportLink, ExportRequest
-from environment.models import ExportRequestNotice
+from environment.models import CloudIdentity, ExportRequestNotice
 from environment.services import (
     CHECKING_MESSAGE,
     EXPORT_LIMIT_CODES,
@@ -731,15 +731,55 @@ def _notify(user, message: str, url: str) -> None:
     create_notification(user, NotificationType.GENERIC, message[:500], url=url)
 
 
+def _notify_once(user, record: ExportRequest, url: str) -> None:
+    """Tell the user about the record's state unless they were told before."""
+    try:
+        with transaction.atomic():
+            ExportRequestNotice.objects.create(
+                user=user, export_id=record.export_id, state=record.state
+            )
+    except IntegrityError:
+        return
+    _notify(user, _decision_message(record), url)
+
+
+def notify_decision(record: ExportRequest) -> None:
+    """Tell the requester, in the portal's notifications, that a reviewer has
+    just released or not released this request: `record` is the API's answer
+    to the review call.
+
+    The requester is the one portal user whose cloud identity email is the
+    record's (case aside). When there is none, or more than one, nothing is
+    done here and they are told when they next view the portal's environment
+    pages, as is anyone already told. Never raises.
+    """
+    try:
+        if record.state not in NOTIFY_STATES or not record.user_email:
+            return
+        identities = list(
+            CloudIdentity.objects.filter(
+                email__iexact=record.user_email
+            ).select_related("user")[:2]
+        )
+        if len(identities) != 1:
+            return
+        _notify_once(
+            identities[0].user, record, reverse("shared_bucket_export_requests")
+        )
+    except Exception:
+        logger.warning("Export decision not notified at review", exc_info=True)
+
+
 def notify_decisions(user, records: Optional[list] = None) -> None:
     """Tell the user, in the portal's notifications, about each request of
     theirs that was released or not released since they were last told, and
     about a request they were told was being checked that was then refused
     (the copy for review failed).
 
-    The API sends the portal no events, so the user's requests are read when
-    they view the portal's environment pages: at most every few minutes
-    unless the records are passed in. Never raises.
+    A reviewer's decision made in the portal is told at once
+    (notify_decision). The API sends the portal no events, so the user's
+    requests are also read when they view the portal's environment pages: at
+    most every few minutes unless the records are passed in. Never raises.
     """
     try:
         if records is None:
@@ -761,13 +801,6 @@ def notify_decisions(user, records: Optional[list] = None) -> None:
                 and record.export_id in seen_checking
             ):
                 continue
-            try:
-                with transaction.atomic():
-                    ExportRequestNotice.objects.create(
-                        user=user, export_id=record.export_id, state=record.state
-                    )
-            except IntegrityError:
-                continue
-            _notify(user, _decision_message(record), url)
+            _notify_once(user, record, url)
     except Exception:
         logger.warning("Export decision notifications not refreshed", exc_info=True)
