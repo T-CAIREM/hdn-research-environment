@@ -36,6 +36,7 @@
             <th>State</th>
             <th>Size</th>
             <th>Format</th>
+            <th>Check</th>
             <th>Checks</th>
             <th>Requester history (30 days)</th>
             <th>Expires</th>
@@ -57,6 +58,12 @@
             <td>{{ item.state_label }}</td>
             <td>{{ item.size_text }}</td>
             <td>{{ item.record.format|default:"" }}</td>
+            <td>
+              {% with check=item.check %}
+                {% if check.label %}<span class="badge {{ check.badge }}">{{ check.label }}</span>{% endif %}
+                {% if check.runs_code_on_load %}<br><span class="badge badge-danger">Runs code on load</span>{% endif %}
+              {% endwith %}
+            </td>
             <td>
               {% if item.coverage.partial %}
                 <span class="badge badge-warning">Partly checked</span><br>

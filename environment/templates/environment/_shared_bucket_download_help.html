@@ -12,18 +12,20 @@
     </p>
     <p class="mb-1">
       Accepted formats: {{ export_formats }}. Up to {{ export_max_size }} per file.
-      {% if export_held %}Every file that passes the checks waits for a staff member to release it before a download link is issued.{% endif %}
+      {% if export_held %}Every file of an accepted type is held for a staff reviewer, who decides whether it may leave the platform; a download link is issued only once it is released.{% endif %}
       <a href="{% url 'shared_bucket_export_requests' %}">Your download requests</a>
     </p>
     <details>
       <summary>What happens when I download, and why might a download be refused?</summary>
       <ul class="mb-0 mt-1">
-        <li>Each file is checked before the download starts: its type must be one of the accepted formats, its content must match that type, and it must be within the size limit. Pickle, joblib and R object files that look like data tables rather than a model are refused.</li>
+        <li>Each file is checked before the download starts: its type must be one of the accepted formats and it must be within the size limit.</li>
         <li>The platform keeps a copy of every downloaded file and records who downloaded it, when, and from which bucket.</li>
         <li>Downloading data (datasets, extracts or data derived from them) is not permitted, in any format. Downloads are reviewed.</li>
+        <li>Save the model without its training data: a fitted R model keeps its data unless you remove it, and a pickle or joblib file holds whatever the saved object holds.</li>
         <li>There is a limit on how much each person can download in a day. If you reach it, try again later.</li>
         {% if export_held %}
-          <li>A file that passes the checks is copied for review (a large file can take a few hours) and then waits for a staff member to release it. You can leave the page meanwhile; <a href="{% url 'shared_bucket_export_requests' %}">your download requests</a> show where each request is, and you are told in your portal notifications when it is released or not released.</li>
+          <li>A file of an accepted type is copied for review (a large file can take a few hours) and then waits for a staff member to release it. You can leave the page meanwhile; <a href="{% url 'shared_bucket_export_requests' %}">your download requests</a> show where each request is, and you are told in your portal notifications when it is released or not released.</li>
+          <li>The reviewer looks at what the file contains and decides; a file that holds data is not released.</li>
           <li>Once a request is released, get its download link from your download requests{% if export_link_lifetime %}; the link is valid for {{ export_link_lifetime }}{% endif %}. The file comes straight from storage, and a broken download can be resumed while the link is valid. After that, get a new link.</li>
         {% else %}
           <li>The download link is valid for {{ export_link_lifetime|default:"a short time" }}. If it expires, select <em>Download</em> again.</li>

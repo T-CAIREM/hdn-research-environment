@@ -2624,7 +2624,7 @@ def is_export_retryable(code, retry_after_seconds) -> bool:
 
 
 CHECKING_MESSAGE = (
-    "The file passed the automatic checks and a copy is being made for review. "
+    "The file's type and size were accepted and a copy is being made for review. "
     "A large file can take a few hours. You can leave this page: the request "
     "stays on your download requests."
 )
@@ -2650,9 +2650,10 @@ def held_export_message(held: ExportHeld) -> str:
         else ""
     )
     return (
-        "The file was checked and is waiting for a staff member to release it; "
-        "there is no download link yet. You will be notified when it is "
-        f"reviewed.{expires}"
+        "The file's type and size were accepted and it is waiting for a staff "
+        "member to release it: a reviewer decides whether it may leave the "
+        "platform, and there is no download link yet. You will be notified when "
+        f"it is reviewed.{expires}"
     )
 
 

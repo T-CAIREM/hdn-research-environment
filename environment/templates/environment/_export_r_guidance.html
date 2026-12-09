@@ -4,7 +4,7 @@
 {% endcomment %}
 <div class="export-r-guidance mt-2">
   <p class="mb-1">
-    Fitted R models commonly keep their training data, and such files are refused. The simplest fix is the
+    Fitted R models commonly keep their training data, and a file that holds data is not released. The simplest fix is the
     <code>butcher</code> package, which removes the parts of a fitted model that hold the data while keeping prediction:
   </p>
 <pre class="mb-1"><code>fit &lt;- butcher::butcher(fit)

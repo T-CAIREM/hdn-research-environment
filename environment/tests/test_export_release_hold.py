@@ -1876,3 +1876,322 @@ class RefusalCausesTestCase(TestCase):
         self.assertIn(
             "Not accepted: you already have the most requests waiting", content
         )
+
+
+# The content check's findings: the API's closed list, with the portal's own
+# short label for the queue and its sentence for the request page.
+FINDINGS = {
+    "passed": ("Nothing unusual", "The checks found nothing unusual in the file."),
+    "type_mismatch": (
+        "Content does not match the type",
+        "The file&#x27;s content does not match its type.",
+    ),
+    "looks_like_data": (
+        "Looks like data",
+        "The file looks like data rather than a trained model.",
+    ),
+    "keeps_training_data": (
+        "Carries a data table",
+        "The file carries a data table beside the model.",
+    ),
+    "too_much_text": (
+        "More text than usual",
+        "The file carries more text than a model file of this type usually does.",
+    ),
+    "rows_of_text": (
+        "Rows of values in the text",
+        "The file&#x27;s text holds rows of values.",
+    ),
+    "text_in_weights": (
+        "Text in the numeric data",
+        "The file&#x27;s numeric data holds text.",
+    ),
+    "not_checkable": ("Could not be checked", "The file could not be checked."),
+    "check_did_not_finish": ("Check did not finish", "The check did not finish."),
+    "not_checked": ("Not checked", "No content check ran on this file."),
+}
+
+
+class AdvisoryCheckTestCase(TestCase):
+    """The content check is reported to the reviewer and decides nothing: the
+    staff pages name the finding, show what the checks said, warn beside the
+    inspect link about a file that runs code when it is opened, and keep
+    working against an API that reports no check at all. The requester is not
+    told the finding."""
+
+    def setUp(self):
+        self.staff = create_user("reviewer")
+        self.staff.user_permissions.add(
+            Permission.objects.get(
+                content_type__app_label="environment",
+                codename="review_model_exports",
+            )
+        )
+        self.client.force_login(self.staff)
+
+    def staff_record(self, check=None, **extra):
+        data = record(
+            extra.pop("state", "pending_release"),
+            user_email="member@cloud.example.com",
+            # The checks stop at a finding, so there is no coverage to report.
+            check_summary=None,
+        )
+        if check is not None:
+            data["check"] = check
+        data.update(extra)
+        return data
+
+    def check(self, finding, **extra):
+        data = {
+            "mode": "advisory",
+            "advisory": True,
+            "finding": finding,
+            "message": f"The API's sentence for {finding}.",
+            "detail": None,
+            "runs_code_on_load": False,
+            "load_warning": None,
+        }
+        data.update(extra)
+        return data
+
+    def detail(self, check=None, **extra):
+        with patch(
+            "environment.api.get_export_review",
+            return_value=api_answer(200, self.staff_record(check, **extra)),
+        ):
+            return self.client.get(
+                reverse("export_review_detail", kwargs={"export_id": EXPORT_ID})
+            ).content.decode()
+
+    def queue(self, records):
+        with patch(
+            "environment.api.list_export_reviews",
+            return_value=api_answer(200, {"exports": records}),
+        ):
+            return self.client.get(reverse("export_review_queue")).content.decode()
+
+    def test_an_api_that_reports_no_check_shows_nothing(self):
+        # The field is additive: an older API sends no `check` at all, and a
+        # request still being checked sends one without a finding.
+        for body in (None, self.check(None, message=None)):
+            content = self.detail(body)
+            self.assertNotIn('id="export-review-check"', content)
+            self.assertNotIn("Automatic check:", content)
+            self.assertIn('id="export-review-record"', content)
+            self.assertNotIn('id="export-review-load-warning"', content)
+        content = self.queue([self.staff_record()])
+        self.assertIn("<th>Check</th>", content)
+        self.assertNotIn("badge-warning", content)
+
+    def test_each_finding_has_its_own_words(self):
+        for finding, (label, message) in FINDINGS.items():
+            content = self.detail(self.check(finding))
+            self.assertIn(f"Automatic check: {label}", content, finding)
+            self.assertIn(message, content, finding)
+            # The portal's wording, not the API's sentence.
+            self.assertNotIn("The API&#x27;s sentence", content, finding)
+            self.assertIn(label, self.queue([self.staff_record(self.check(finding))]))
+
+    def test_a_finding_the_portal_does_not_know_keeps_the_api_sentence(self):
+        content = self.detail(self.check("something_new"))
+        self.assertIn(
+            "Automatic check: The API&#x27;s sentence for something_new.", content
+        )
+        content = self.queue([self.staff_record(self.check("something_new"))])
+        self.assertIn("The API&#x27;s sentence for something_new.", content)
+
+    def test_a_finding_without_a_sentence_shows_nothing(self):
+        content = self.detail(self.check("something_new", message=None))
+        self.assertNotIn('id="export-review-check"', content)
+        self.assertIn('id="export-review-record"', content)
+
+    def test_a_flagged_file_stands_out_in_the_queue(self):
+        content = self.queue(
+            [
+                self.staff_record(self.check("passed")),
+                self.staff_record(
+                    self.check("looks_like_data"), export_id=OTHER_EXPORT_ID
+                ),
+            ]
+        )
+        self.assertEqual(content.count("badge badge-success"), 1)
+        self.assertEqual(content.count("badge badge-warning"), 1)
+        self.assertIn("Looks like data", content)
+
+    def test_the_advisory_line_says_the_check_decided_nothing(self):
+        content = self.detail(self.check("looks_like_data"))
+        self.assertIn("did not decide anything about this file", content)
+        self.assertIn("Judge the content yourself before releasing it.", content)
+        # Enforced checks did decide: the file never reached the queue on a
+        # finding, and the line would be wrong.
+        content = self.detail(
+            self.check("looks_like_data", mode="enforce", advisory=False)
+        )
+        self.assertNotIn("did not decide anything", content)
+        self.assertIn("The file looks like data rather than a trained model.", content)
+
+    def test_what_the_checks_said_is_shown_and_escaped(self):
+        content = self.detail(
+            self.check("too_much_text", detail="too much text <b>crafted</b>")
+        )
+        self.assertIn("What the checks said: too much text", content)
+        self.assertIn("&lt;b&gt;crafted&lt;/b&gt;", content)
+        self.assertNotIn("<b>crafted</b>", content)
+        self.assertNotIn(
+            "What the checks said", self.detail(self.check("too_much_text"))
+        )
+
+    def test_the_load_warning_sits_beside_the_inspect_link(self):
+        warning = "Opening this file can run code it carries: it is a joblib file."
+        content = self.detail(
+            self.check(
+                "passed",
+                runs_code_on_load=True,
+                load_warning=warning,
+            )
+        )
+        self.assertIn(warning, content)
+        self.assertIn("Before you inspect this file:", content)
+        # Right above the inspect control, and after the record.
+        self.assertLess(
+            content.index('id="export-review-load-warning"'),
+            content.index('id="export-inspect-form"'),
+        )
+        self.assertLess(
+            content.index('id="export-review-record"'),
+            content.index('id="export-review-load-warning"'),
+        )
+        # No finding can hide it, and it is not worded as a safe file.
+        content = self.detail(
+            self.check("looks_like_data", runs_code_on_load=True, load_warning=None)
+        )
+        self.assertIn("Open it only where running that code does no harm.", content)
+        self.assertNotIn("safe to open", content)
+        self.assertIn(
+            "Runs code on load",
+            self.queue(
+                [self.staff_record(self.check("passed", runs_code_on_load=True))]
+            ),
+        )
+
+    def test_no_load_warning_for_a_format_that_does_not_run_code(self):
+        content = self.detail(self.check("passed"))
+        self.assertNotIn('id="export-review-load-warning"', content)
+        self.assertNotIn(
+            "Runs code on load", self.queue([self.staff_record(self.check("passed"))])
+        )
+
+    def test_a_finding_leaves_the_coverage_notice_alone(self):
+        # With a finding the API reports no check summary; the page still says
+        # what it knows about coverage and shows no figures.
+        content = self.detail(self.check("looks_like_data"))
+        self.assertIn('id="export-review-coverage-unknown"', content)
+        self.assertNotIn('id="export-review-partial"', content)
+
+
+class RequesterCopyTestCase(TestCase):
+    """What the requester is told holds whether the API's content checks
+    decide anything or not: a file of an accepted type is held for a reviewer,
+    who decides. The finding is for staff only."""
+
+    def setUp(self):
+        self.user = create_user("member")
+        self.client.force_login(self.user)
+        cache.clear()
+
+    def requests_page(self, records):
+        with patch(
+            "environment.api.list_export_requests",
+            return_value=api_answer(200, {"exports": records}),
+        ):
+            return self.client.get(
+                reverse("shared_bucket_export_requests")
+            ).content.decode()
+
+    def test_the_held_messages_name_the_reviewer_not_a_content_check(self):
+        held = export_requests.status_message(
+            export_requests._record(record("pending_release"))
+        )
+        self.assertIn("waiting for a staff member to release it", held)
+        self.assertIn(
+            "a reviewer decides whether the file may leave the platform", held
+        )
+        checking = export_requests.status_message(
+            export_requests._record(record("checking"))
+        )
+        self.assertIn("type and size were accepted", checking)
+        self.assertNotIn("passed the automatic checks", checking)
+        payload, status = export_result_payload(
+            ExportHeld(export_id=EXPORT_ID, state="pending_release", filename="m.pt")
+        )
+        self.assertEqual(status, 202)
+        self.assertIn("type and size were accepted", payload["message"])
+        self.assertIn(
+            "a reviewer decides whether it may leave the platform", payload["message"]
+        )
+
+    def test_the_download_help_does_not_promise_a_content_refusal(self):
+        help_text = render_to_string(
+            "environment/_shared_bucket_download_help.html",
+            {
+                "export_enabled": True,
+                "export_formats": ".rds, .pkl",
+                "export_max_size": "5 GB",
+                "export_held": True,
+            },
+        )
+        self.assertIn("its type must be one of the accepted formats", help_text)
+        self.assertNotIn("its content must match that type", help_text)
+        self.assertNotIn(
+            "look like data tables rather than a model are refused", help_text
+        )
+        self.assertIn("held for a staff reviewer", help_text)
+        self.assertIn("a file that holds data is not released", help_text)
+        self.assertIn("Save the model without its training data", help_text)
+
+    def test_the_requester_is_not_told_the_finding(self):
+        content = self.requests_page(
+            [
+                record(
+                    "pending_release",
+                    check={
+                        "mode": "advisory",
+                        "advisory": True,
+                        "finding": "looks_like_data",
+                        "message": "The file looks like data rather than a trained model.",
+                        "detail": "holds a data table (pandas.DataFrame)",
+                        "runs_code_on_load": True,
+                        "load_warning": "Opening this file can run code it carries.",
+                    },
+                )
+            ]
+        )
+        self.assertIn("Waiting for release by staff", content)
+        self.assertNotIn("looks like data", content)
+        self.assertNotIn("pandas.DataFrame", content)
+        self.assertNotIn("run code it carries", content)
+
+    def test_the_r_help_follows_a_reviewer_who_found_data(self):
+        # With the checks advisory no request is refused for its content, so
+        # the help that used to come with that refusal follows the decision.
+        content = self.requests_page(
+            [
+                record(
+                    "denied",
+                    deny_reason="contains_data",
+                    object_name="runs/fit.rds",
+                    reviewed_at="2026-12-09T10:00:00Z",
+                ),
+                record(
+                    "denied",
+                    deny_reason="contains_data",
+                    object_name="runs/fit.pkl",
+                    export_id=OTHER_EXPORT_ID,
+                    reviewed_at="2026-12-09T10:00:00Z",
+                ),
+            ]
+        )
+        self.assertIn("Reason: the file contains data", content)
+        # Only the R file: the help is about an R model.
+        self.assertEqual(content.count("How to remove the data from an R model"), 1)
+        self.assertIn("a file that holds data is not released", content)

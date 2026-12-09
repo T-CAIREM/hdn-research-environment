@@ -19,9 +19,10 @@
   {% include "message_snippet.html" %}
   <h3 class="mb-4 jumbotron">Your download requests</h3>
   <p>
-    Model files you asked to download from shared buckets in the last 30 days. A file that passes the checks may be
-    copied for review and wait for a staff member to release it; you are told in your portal notifications when it is
-    released or not released. This page updates itself while a file is being checked and copied.
+    Model files you asked to download from shared buckets in the last 30 days. A file of an accepted type may be
+    copied for review and wait for a staff member, who looks at what it contains and decides whether it may leave the
+    platform; you are told in your portal notifications when it is released or not released. This page updates itself
+    while a file is being checked and copied.
   </p>
   {% if not error and limited_count %}
     <p class="text-muted" id="export-requests-limited">

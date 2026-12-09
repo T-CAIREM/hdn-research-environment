@@ -183,6 +183,59 @@ UNCHECKED_LABELS = {
     ),
 }
 
+# What the content check found, by the API's stable finding code: a short
+# label for the queue and a sentence for the request page. The list is closed;
+# an unknown code falls back to the API's own sentence.
+CHECK_LABELS = {
+    "passed": ("Nothing unusual", "The checks found nothing unusual in the file."),
+    "type_mismatch": (
+        "Content does not match the type",
+        "The file's content does not match its type.",
+    ),
+    "looks_like_data": (
+        "Looks like data",
+        "The file looks like data rather than a trained model.",
+    ),
+    "keeps_training_data": (
+        "Carries a data table",
+        "The file carries a data table beside the model.",
+    ),
+    "too_much_text": (
+        "More text than usual",
+        "The file carries more text than a model file of this type usually does.",
+    ),
+    "rows_of_text": (
+        "Rows of values in the text",
+        "The file's text holds rows of values.",
+    ),
+    "text_in_weights": (
+        "Text in the numeric data",
+        "The file's numeric data holds text.",
+    ),
+    "not_checkable": ("Could not be checked", "The file could not be checked."),
+    "check_did_not_finish": ("Check did not finish", "The check did not finish."),
+    "not_checked": ("Not checked", "No content check ran on this file."),
+}
+
+# The reviewer's cue for a finding: green when the checks found nothing, grey
+# when they did not look at the content, amber for anything else (a code we do
+# not know included).
+CHECK_TONES = {"passed": "success", "not_checked": "secondary"}
+
+# Said with every advisory finding: the check decided nothing.
+CHECK_ADVISORY_NOTE = (
+    "The automatic check did not decide anything about this file: the system "
+    "only refuses a file type it does not accept or a file over the size limit. "
+    "Judge the content yourself before releasing it."
+)
+
+# Said when the API reports that the format runs code on load but gives no
+# sentence of its own.
+CHECK_LOAD_WARNING = (
+    "Opening this file can run code it carries. Open it only where running that "
+    "code does no harm."
+)
+
 # The check summary's figures shown to staff, in this order.
 CHECK_FACTS = (
     ("text_bytes", "text bytes"),
@@ -311,6 +364,7 @@ def _record(data) -> Optional[ExportRequest]:
         md5_hash=text("md5_hash"),
         object_generation=number("object_generation"),
         check_summary=mapping("check_summary"),
+        check=mapping("check"),
         history=mapping("history"),
         reviewed_by=text("reviewed_by"),
         review_note=text("review_note"),
@@ -341,8 +395,9 @@ def status_message(record: ExportRequest) -> str:
             else ""
         )
         return (
-            "Checked and copied for review; waiting for a staff member to release "
-            f"it. There is no download link yet.{expires}"
+            "Copied for review and waiting for a staff member to release it: a "
+            "reviewer decides whether the file may leave the platform. There is "
+            f"no download link yet.{expires}"
         )
     if state == "released":
         until = (
@@ -496,6 +551,58 @@ def _unchecked_text(item) -> Optional[str]:
     return item[:300] if isinstance(item, str) and item else None
 
 
+def request_guidance(record: ExportRequest) -> Optional[str]:
+    """Which extra help to show with a request's outcome, if any.
+
+    A refused file is named by the check's reason. A file a reviewer did not
+    release because it contains data gets the same help: with the checks
+    advisory, that decision takes the place of the refusal.
+    """
+    name = record.object_name or record.filename
+    if record.state == "refused":
+        return export_guidance(record.reason, name)
+    if record.state == "denied" and record.deny_reason == "contains_data":
+        return export_guidance("keeps_training_data", name)
+    return None
+
+
+def check_info(record: ExportRequest) -> dict:
+    """What the content check said about the file, for a reviewer.
+
+    The check decides nothing while it is advisory: the file is held either
+    way and the reviewer judges the content. An API that does not report the
+    check (an older one) leaves nothing to show, never an error, and a finding
+    code we do not know falls back to the API's own sentence.
+    """
+    check = record.check if isinstance(record.check, dict) else None
+    if check is None:
+        return {"present": False}
+    finding = text_of(check, "finding")
+    message = text_of(check, "message")
+    label, own_message = CHECK_LABELS.get(finding, (None, None))
+    tone = CHECK_TONES.get(finding, "warning")
+    runs_code = check.get("runs_code_on_load") is True
+    detail = text_of(check, "detail")
+    return {
+        "present": True,
+        "finding": finding,
+        "advisory": check.get("advisory") is True,
+        # An unknown code: the API's own label and sentence.
+        "label": label or (message[:120] if message else None),
+        "message": own_message or message,
+        "detail": detail[:500] if detail else None,
+        "style": f"alert-{tone}",
+        "badge": f"badge-{tone}",
+        "advisory_note": CHECK_ADVISORY_NOTE,
+        "runs_code_on_load": runs_code,
+        "load_warning": (
+            (text_of(check, "load_warning") or CHECK_LOAD_WARNING)[:500]
+            if runs_code
+            else None
+        ),
+    }
+
+
 def describe(record: ExportRequest) -> dict:
     """What to show for a record: labels and plain-word reasons."""
     return {
@@ -508,12 +615,9 @@ def describe(record: ExportRequest) -> dict:
             if record.state == "denied"
             else None
         ),
-        "guidance": (
-            export_guidance(record.reason, record.object_name or record.filename)
-            if record.state == "refused"
-            else None
-        ),
+        "guidance": request_guidance(record),
         "coverage": check_coverage(record.check_summary),
+        "check": check_info(record),
         "check_facts": [
             (label, record.check_summary[key])
             for key, label in CHECK_FACTS

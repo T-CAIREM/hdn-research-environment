@@ -260,8 +260,8 @@ class ExportRefusal:
 
 @dataclass
 class ExportHeld:
-    """An export request that passed the checks and is being copied for
-    review, waits for staff release, or has been released; it carries no
+    """An export request for a file of an accepted type that is being copied
+    for review, waits for staff release, or has been released; it carries no
     link."""
 
     export_id: str
@@ -298,6 +298,10 @@ class ExportRequest:
     md5_hash: Optional[str] = None
     object_generation: Optional[int] = None
     check_summary: Optional[dict] = None
+    # What the API's content check said about the file (staff view only, and
+    # only from an API that reports it): mode, finding, message, detail and
+    # whether the format runs code when the file is opened.
+    check: Optional[dict] = None
     history: Optional[dict] = None
     reviewed_by: Optional[str] = None
     review_note: Optional[str] = None

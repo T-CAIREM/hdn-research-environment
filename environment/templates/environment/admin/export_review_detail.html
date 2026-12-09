@@ -10,7 +10,15 @@
     {% if error %}
       <div class="alert alert-danger" role="alert">{{ error }}</div>
     {% else %}
-      {% with record=request_info.record coverage=request_info.coverage %}
+      {% with record=request_info.record coverage=request_info.coverage check=request_info.check %}
+      {% if check.label %}
+        <div class="alert {{ check.style }}" role="alert" id="export-review-check">
+          <h5 class="alert-heading">Automatic check: {{ check.label }}</h5>
+          <p class="mb-1">{{ check.message }}</p>
+          {% if check.detail %}<p class="mb-1">What the checks said: {{ check.detail }}</p>{% endif %}
+          {% if check.advisory %}<p class="mb-0">{{ check.advisory_note }}</p>{% endif %}
+        </div>
+      {% endif %}
       {% if coverage.partial %}
         <div class="alert alert-warning" role="alert" id="export-review-partial">
           <h5 class="alert-heading">Only partly checked automatically</h5>
@@ -77,6 +85,11 @@
         <p class="text-muted">No staff actions yet.</p>
       {% endif %}
 
+      {% if check.runs_code_on_load %}
+        <div class="alert alert-danger" role="alert" id="export-review-load-warning">
+          <strong>Before you inspect this file:</strong> {{ check.load_warning }}
+        </div>
+      {% endif %}
       {% if record.state == "pending_release" or record.state == "released" %}
       <form method="post" action="{% url 'export_review_inspect' export_id=record.export_id %}" class="mb-3" id="export-inspect-form">
         {% csrf_token %}
