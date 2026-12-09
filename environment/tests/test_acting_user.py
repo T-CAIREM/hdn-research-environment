@@ -300,7 +300,9 @@ class SharedBucketOwnershipTestCase(TestCase):
 
     @patch("environment.services.delete_shared_bucket")
     @patch("environment.services.get_shared_workspaces_list")
-    def test_html_delete_by_owner(self, mock_shared_workspaces, mock_delete):
+    def test_html_delete_by_owner_sends_owner(
+        self, mock_shared_workspaces, mock_delete
+    ):
         mock_shared_workspaces.return_value = make_shared_workspaces(is_owner=True)
         self.client.force_login(self.owner)
         response = self.client.delete(
@@ -309,7 +311,7 @@ class SharedBucketOwnershipTestCase(TestCase):
             content_type="application/json",
         )
         self.assertEqual(response.status_code, 200)
-        mock_delete.assert_called_once_with(bucket_name=OWNER_BUCKET)
+        mock_delete.assert_called_once_with(bucket_name=OWNER_BUCKET, user=self.owner)
 
     @patch("environment.services.delete_shared_bucket")
     @patch("environment.services.get_shared_workspaces_list")
@@ -558,6 +560,7 @@ class WorkbenchOwnershipTestCase(TestCase):
             workspace_project_id=OWNER_WORKSPACE,
             service_account_name=OWNER_SA,
             collaborator_email="other@example.com",
+            user=self.owner,
         )
 
     @patch("environment.services.add_workbench_collaborator")
@@ -676,7 +679,7 @@ class WorkbenchOwnershipTestCase(TestCase):
             url, data=json.dumps(body), content_type="application/json"
         )
         self.assertEqual(response.status_code, 200)
-        mock_mark.assert_called_once_with(7)
+        mock_mark.assert_called_once_with(7, user=self.owner)
 
 
 @skipIf(
@@ -747,7 +750,7 @@ class WorkspaceBillingOwnershipTestCase(TestCase):
             {"workspace_project_id": OWNER_WORKSPACE, "billing_account_id": "acc"},
         )
         self.assertEqual(response.status_code, 302)
-        mock_update.assert_called_once_with("others-workspace", "acc")
+        mock_update.assert_called_once_with("others-workspace", "acc", user=self.other)
 
 
 @skipIf(

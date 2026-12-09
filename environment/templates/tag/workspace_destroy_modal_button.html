@@ -43,7 +43,11 @@
                     <button
                         type="button"
                         class="btn btn-danger environment-action-button inside-modal-button"
-                        onclick="sendRequest('{{ request_data }}', '{{ request_method }}', '{{ request_url }}', '{{ button_type }}')"
+                        data-request="{{ request_data }}"
+                        data-method="{{ request_method }}"
+                        data-url="{{ request_url }}"
+                        data-button-type="{{ button_type }}"
+                        onclick="sendRequest(this.dataset.request, this.dataset.method, this.dataset.url, this.dataset.buttonType)"
                     >
                         Destroy
                     </button>

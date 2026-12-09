@@ -6,6 +6,7 @@ from django import template
 from django.apps import apps
 from django.urls import reverse
 from django.utils import timezone
+from django.utils.html import format_html
 
 from environment.entities import (
     ResearchEnvironment,
@@ -194,12 +195,19 @@ def environment_renew_certificate_modal(
     except Exception:
         expiry_date_formatted = expiration_date_str
     button_class = "btn-danger" if is_expired else "btn-warning"
+    # The date comes from the API; format_html escapes it.
     modal_body = (
-        f"Your SSL certificate expired on <strong>{expiry_date_formatted}</strong>. "
-        "Please renew it to restore HTTPS security and access to your environment."
+        format_html(
+            "Your SSL certificate expired on <strong>{}</strong>. "
+            "Please renew it to restore HTTPS security and access to your environment.",
+            expiry_date_formatted,
+        )
         if is_expired
-        else f"Your SSL certificate will expire on <strong>{expiry_date_formatted}</strong>. "
-        "If you do not renew it, your environment will lose HTTPS security and may become inaccessible."
+        else format_html(
+            "Your SSL certificate will expire on <strong>{}</strong>. "
+            "If you do not renew it, your environment will lose HTTPS security and may become inaccessible.",
+            expiry_date_formatted,
+        )
     )
 
     result_data = {

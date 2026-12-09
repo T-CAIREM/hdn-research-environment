@@ -125,7 +125,9 @@
                                                     Manage files
                                                 </a>
                                             {% else %}
-                                                Shared
+                                                <a href="{% url 'manage_shared_bucket_files' shared_workspace_name=workspace.gcp_project_id shared_bucket_name=bucket.name %}" class="btn btn-sm btn-outline-primary">
+                                                    View files
+                                                </a>
                                             {% endif %}
                                             </div>
                                         </div>

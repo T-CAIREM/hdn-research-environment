@@ -313,8 +313,11 @@ def _handle_api_error(
         additional_context: Optional dictionary with additional context for logging
 
     Raises:
-        exception_class: The specified exception with appropriate error message
+        exception_class: The specified exception with appropriate error message.
+            The exception carries the API's answer as api_status (HTTP status),
+            api_error (the "error" code) and api_message (the "message").
     """
+    api_error = api_message = None
     try:
         # Try to extract error message from response
         if response.content:
@@ -322,6 +325,8 @@ def _handle_api_error(
                 error_data = response.json()
                 if isinstance(error_data, dict):
                     error_message = error_data.get("error", "Unknown API error")
+                    api_error = error_data.get("error")
+                    api_message = error_data.get("message")
                 else:
                     error_message = str(error_data)
             except (ValueError, TypeError):
@@ -353,8 +358,12 @@ def _handle_api_error(
             },
         )
 
-        # Raise the appropriate exception
-        raise exception_class(error_message)
+        # Raise the appropriate exception, with the API's answer attached
+        error = exception_class(error_message)
+        error.api_status = getattr(response, "status_code", None)
+        error.api_error = api_error if isinstance(api_error, str) else None
+        error.api_message = api_message if isinstance(api_message, str) else None
+        raise error
 
     except Exception as e:
         # If error handling itself fails, log that and re-raise

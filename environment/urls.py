@@ -112,6 +112,11 @@ urlpatterns = [
         name="generate_bucket_signed_url",
     ),
     path(
+        "sharing/export/<bucket_name>",
+        views.export_shared_bucket_file,
+        name="export_shared_bucket_file",
+    ),
+    path(
         "sharing/<bucket_name>",
         views.get_shared_bucket_content,
         name="get_shared_bucket_content",
@@ -313,6 +318,11 @@ urlpatterns = [
         "api/sharing/generate_signed_url/<bucket_name>",
         react_views.generate_signed_url,
         name="react_views.generate_signed_url",
+    ),
+    path(
+        "api/sharing/export/<bucket_name>",
+        react_views.export_shared_bucket_file,
+        name="react_views.export_shared_bucket_file",
     ),
     path(
         "api/sharing/<bucket_name>",

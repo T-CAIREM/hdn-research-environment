@@ -184,6 +184,10 @@ def serialize_shared_bucket_objects(
             "size": obj.size,
             "modification_time": obj.modification_time,
             "full_path": obj.full_path,
+            "size_bytes": obj.size_bytes,
+            "generation": obj.generation,
+            "exportable": obj.exportable,
+            "export_refusal": obj.export_refusal,
         }
         for obj in objects
     ]

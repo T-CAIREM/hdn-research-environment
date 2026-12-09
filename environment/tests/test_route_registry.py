@@ -98,10 +98,12 @@ ROUTES = {
     "react_views.revoke_shared_bucket_access": BUCKET_PORTAL,
     "react_views.get_bucket_shares": BUCKET_PORTAL,
     "generate_bucket_signed_url": BUCKET_API,
+    "export_shared_bucket_file": BUCKET_API,
     "get_shared_bucket_content": BUCKET_API,
     "create_shared_bucket_directory": BUCKET_API,
     "delete_shared_bucket_content": BUCKET_API,
     "react_views.generate_signed_url": BUCKET_API,
+    "react_views.export_shared_bucket_file": BUCKET_API,
     "react_views.get_shared_bucket_content": BUCKET_API,
     "react_views.create_shared_bucket_directory": BUCKET_API,
     "react_views.delete_shared_bucket_content": BUCKET_API,
@@ -161,7 +163,7 @@ EXPECTED_STATUS = {
 }
 
 # API calls that carry no user and return no user data.
-USERLESS_API_CALLS = set()
+USERLESS_API_CALLS = {"get_export_settings"}
 
 ALL_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
 

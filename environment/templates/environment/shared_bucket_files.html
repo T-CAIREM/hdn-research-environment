@@ -10,7 +10,23 @@
 
 <div id="forms-and-panel">
     {% csrf_token %}
-    {% include "environment/bucket_files_form.html" %}
+    {# Values the scripts below need. They are read from these attributes, never written into the scripts. #}
+    <div id="shared-bucket-files-config" hidden
+         data-current-dir="{{ current_dir_path|default_if_none:'' }}"
+         data-content-url="{% url 'get_shared_bucket_content' shared_bucket_name %}"
+         data-upload-url="{% url 'generate_bucket_signed_url' bucket_name=shared_bucket_name %}"
+         data-export-url="{% url 'export_shared_bucket_file' bucket_name=shared_bucket_name %}"
+         data-create-directory-url="{% url 'create_shared_bucket_directory' bucket_name=shared_bucket_name %}"
+         data-delete-url="{% url 'delete_shared_bucket_content' bucket_name=shared_bucket_name %}"></div>
+    {% if can_write %}
+      {% include "environment/bucket_files_form.html" %}
+    {% else %}
+      <p class="text-muted mt-2" id="read-only-notice">
+        You have read-only access to this bucket: you can browse and download files, but not upload, create folders or delete.
+      </p>
+    {% endif %}
+    {% include "environment/_shared_bucket_download_help.html" %}
+    <div id="export-message" class="alert alert-danger" role="alert" style="display: none;"></div>
     <div id="files-panel" class="card">
       <div class="card-header">
       </div>
@@ -18,38 +34,59 @@
         <col class="files-panel-name"></col>
         <col class="files-panel-size"></col>
         <col class="files-panel-date"></col>
-        <col class="files-panel-checkbox"></col>
+        {% if export_enabled %}<col class="files-panel-download"></col>{% endif %}
+        {% if can_write %}<col class="files-panel-checkbox"></col>{% endif %}
         <thead>
           <tr>
             <th>Name</th>
             <th>Size</th>
             <th>Modified</th>
-            <th></th>
+            {% if export_enabled %}<th>Download</th>{% endif %}
+            {% if can_write %}<th></th>{% endif %}
           </tr>
         </thead>
         <tbody>
         {% if current_dir_path %}
           <tr class="parentdir">
-            <td><a href="#files-panel" onclick="return navigateSharedBucketDir('{{ parent_dir }}')">Parent Directory</a></td>
+            <td><a href="#files-panel" data-path="{{ parent_dir }}" onclick="return navigateSharedBucketDir(this.dataset.path)">Parent Directory</a></td>
             <td></td>
             <td></td>
-            <td></td>
+            {% if export_enabled %}<td></td>{% endif %}
+            {% if can_write %}<td></td>{% endif %}
           </tr>
         {% endif %}
         {% for content in bucket_content %}
           {% if content.type == "directory" %}
             <tr class="subdir">
-              <td><a href="#files-panel" onclick="return navigateSharedBucketDir('{{ content.full_path }}')">{{ content.name }}</a></td>
+              <td><a href="#files-panel" data-path="{{ content.full_path }}" onclick="return navigateSharedBucketDir(this.dataset.path)">{{ content.name }}</a></td>
               <td></td>
               <td></td>
-              <td><input type="checkbox" name="items" value="{{ content.full_path }}" onchange="countSelected(this)"></td>
+              {% if export_enabled %}<td></td>{% endif %}
+              {% if can_write %}<td><input type="checkbox" name="items" value="{{ content.full_path }}" onchange="countSelected(this)"></td>{% endif %}
             </tr>
           {% else %}
             <tr>
               <td>{{ content.name }}</td>
               <td>{{ content.size }}</td>
               <td>{{ content.modification_time }}</td>
-              <td><input type="checkbox" name="items" value="{{ content.full_path }}" onchange="countSelected(this)"></td>
+              {% if export_enabled %}
+              <td>
+                {% if content.exportable %}
+                  <button type="button" class="btn btn-sm btn-outline-primary export-file-button" data-full-path="{{ content.full_path }}" data-generation="{{ content.generation|default_if_none:'' }}" onclick="return exportSharedBucketFile(this)">
+                    <i class="fa fa-download"></i> Download
+                  </button>
+                {% elif content.export_refusal == "format_not_allowed" %}
+                  <span class="text-muted small" title="Only the accepted model formats can be downloaded.">File type not accepted</span>
+                {% elif content.export_refusal == "too_large" %}
+                  <span class="text-muted small" title="Files up to {{ export_max_size }} can be downloaded.">Too large</span>
+                {% elif content.export_refusal == "signature_mismatch" %}
+                  <span class="text-muted small">Empty file</span>
+                {% elif content.export_refusal == "export_unavailable" %}
+                  <span class="text-muted small">Not available</span>
+                {% endif %}
+              </td>
+              {% endif %}
+              {% if can_write %}<td><input type="checkbox" name="items" value="{{ content.full_path }}" onchange="countSelected(this)"></td>{% endif %}
             </tr>
           {% endif %}
         {% endfor %}
@@ -57,6 +94,7 @@
       </table>
     </div>
 
+  {% if can_write %}
   <script>
     $(document).ready(() => {
       const dropzoneObj = {
@@ -81,9 +119,10 @@
                 };
             },
             accept: (file, done) => {
-                const payload = {size: file.size, filename: "{{ current_dir_path }}" + file.upload.filename, csrfmiddlewaretoken: "{{ csrf_token }}"};
+                const config = sharedBucketFilesConfig();
+                const payload = {size: file.size, filename: config.currentDir + file.upload.filename, csrfmiddlewaretoken: csrfToken()};
 
-                $.post("{% url 'generate_bucket_signed_url' bucket_name=shared_bucket_name %}", payload, "json")
+                $.post(config.uploadUrl, payload, "json")
                 .done(data => {
                   file.dynamicUploadUrl = data.signed_url;
                   done();
@@ -96,14 +135,63 @@
         $("#myDropzone").dropzone(dropzoneObj);
     });
 </script>
+  {% endif %}
 
 </div>
   <script>
+  // Page values (URLs, current folder) come from #shared-bucket-files-config.
+  // Read them at call time: navigating replaces the panel and its config.
+  function sharedBucketFilesConfig() {
+    return document.getElementById("shared-bucket-files-config").dataset;
+  }
+
+  function csrfToken() {
+    return $("input[name=csrfmiddlewaretoken]").val();
+  }
+
+  // Ask the workbench API (through the portal) for a download link to one
+  // file. The file is checked and recorded first; a refusal is shown with the
+  // reason. Same request pattern as the upload link above.
+  function exportSharedBucketFile(button) {
+    const $button = $(button);
+    const $message = $("#export-message");
+    $message.hide().text("");
+    $button.prop("disabled", true);
+    const payload = {
+      full_path: $button.attr("data-full-path"),
+      generation: $button.attr("data-generation"),
+      csrfmiddlewaretoken: csrfToken(),
+    };
+    $.post(sharedBucketFilesConfig().exportUrl, payload, null, "json")
+      .done(data => {
+        window.location.href = data.signed_url;
+      })
+      .fail(xhr => {
+        const data = xhr.responseJSON || {};
+        // "retry": exports are busy or the file is still being prepared; this
+        // is a notice to try again, not a refusal.
+        const retry = data.retry === true;
+        let text = data.message || "Download is not available right now. Please try again later.";
+        if (data.export_id && !retry) {
+          text += " (Reference: " + data.export_id + ")";
+        }
+        $message
+          .toggleClass("alert-danger", !retry)
+          .toggleClass("alert-info", retry)
+          .text(text)
+          .show();
+      })
+      .always(() => {
+        $button.prop("disabled", false);
+      });
+    return false;
+  };
+
   // Navigate to another file directory and reload the file panel
   // subdir is the full subdirectory
   function navigateSharedBucketDir(subdir) {
     $.ajax({
-            url: "{% url 'get_shared_bucket_content' shared_bucket_name %}",
+            url: sharedBucketFilesConfig().contentUrl,
             data: {'subdir': subdir},
             success: result => {
                 $("#forms-and-panel").html(result);
@@ -114,14 +202,14 @@
   function createSharedBucketDir(subdir) {
     $.ajax({
             type: "POST",
-            url: "{% url 'create_shared_bucket_directory' bucket_name=shared_bucket_name %}",
+            url: sharedBucketFilesConfig().createDirectoryUrl,
             data: JSON.stringify(
             {
               "directory_name": $("#create-directory-name-field").val(),
               "parent_path": subdir,
             }),
             beforeSend: function (xhr){
-               xhr.setRequestHeader('X-CSRFToken', $("input[name=csrfmiddlewaretoken]").val());
+               xhr.setRequestHeader('X-CSRFToken', csrfToken());
               },
             dataType: "json",
             contentType: "application/json",
@@ -136,9 +224,9 @@
   checked_checkboxes.each((index, item) => {
       $.ajax({
               type: "DELETE",
-              url: "{% url 'delete_shared_bucket_content' bucket_name=shared_bucket_name %}",
+              url: sharedBucketFilesConfig().deleteUrl,
               beforeSend: function (xhr){
-               xhr.setRequestHeader('X-CSRFToken', $("input[name=csrfmiddlewaretoken]").val());
+               xhr.setRequestHeader('X-CSRFToken', csrfToken());
               },
               data: JSON.stringify({"full_path": item.value}),
               dataType: "json",

@@ -60,7 +60,8 @@ class EnvironmentActionButtonLoadingStateTestCase(SimpleTestCase):
 
                 self.assertIn(f'data-loading-text="{loading_text}"', html)
                 # The clicked button is handed to sendRequest so only it spins.
-                self.assertIn(f"'{button_type}', this)", html)
+                self.assertIn(f'data-button-type="{button_type}"', html)
+                self.assertIn("this.dataset.buttonType, this)", html)
 
     def test_spinner_is_hidden_until_clicked_and_announced_politely(self):
         html = self._render("pause")

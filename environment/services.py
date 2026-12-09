@@ -7,6 +7,7 @@ from typing import Any, Dict, Iterable, Optional, Tuple
 import requests
 from django.apps import apps
 from django.contrib.sites.shortcuts import get_current_site
+from django.core.cache import cache
 from django.db import transaction
 from django.db.models import Model, Q
 from django.urls import NoReverseMatch, reverse
@@ -14,7 +15,7 @@ from django.urls import NoReverseMatch, reverse
 import environment.constants as constants
 import environment.mailers as mailers
 from environment import api
-from environment.config import draft_workbenches_enabled
+from environment.config import draft_workbenches_enabled, get_support_email
 from environment.decorators import handle_api_error
 from environment.deserializers import (
     _active_project_data_group,
@@ -33,6 +34,9 @@ from environment.deserializers import (
 )
 from environment.entities import (
     DatasetsMonitoringEntry,
+    ExportLink,
+    ExportRefusal,
+    ExportSettings,
     QuotaInfo,
     ResearchEnvironment,
     ResearchWorkspace,
@@ -95,6 +99,7 @@ from environment.models import (
     Workflow,
 )
 from environment.utilities import (
+    _handle_api_error,
     inner_join_iterators,
     left_join_iterators,
     validated_json,
@@ -265,7 +270,10 @@ def is_owned_billing_account_share(
 
 
 def is_workbench_notification(
-    workspace_project_id: str, service_account_name: str, notification_id
+    workspace_project_id: str,
+    service_account_name: str,
+    notification_id,
+    user: User,
 ) -> bool:
     """Whether the notification belongs to this workbench."""
     return any(
@@ -273,6 +281,7 @@ def is_workbench_notification(
         for notification in get_workbench_notifications(
             workspace_project_id=workspace_project_id,
             service_account_name=service_account_name,
+            user=user,
         )
         if isinstance(notification, dict)
     )
@@ -1179,12 +1188,16 @@ def get_workspaces_list(user: User) -> Iterable[ResearchWorkspace]:
 @handle_api_error(
     "Quotas Data Retrieval",
     GetAvailableEnvironmentsFailed,
-    lambda workspace_project_id: {
+    lambda workspace_project_id, user=None: {
         "workspace_project_id": workspace_project_id,
     },
 )
-def list_quotas_data(workspace_project_id: str) -> Iterable[QuotaInfo]:
-    response = api.list_quotas_data(workspace_project_id)
+def list_quotas_data(workspace_project_id: str, user: User) -> Iterable[QuotaInfo]:
+    """The workspace's quotas; with `user`, the API checks that user owns it."""
+    response = api.list_quotas_data(
+        workspace_project_id,
+        user_email=user.cloud_identity.email,
+    )
     data = validated_json(response, expect=dict)
     return deserialize_quotas(data)
 
@@ -1379,9 +1392,9 @@ def renew_environment_certificate(
         workbench_resource_id=workbench_resource_id,
     )
     if not response.ok:
-        error_message = response.json()["error"]
-        logger.error(f"RenewEnvironmentCertificateFailed: {error_message}")
-        raise RenewEnvironmentCertificateFailed(error_message)
+        _handle_api_error(
+            response, "Certificate Renewal", RenewEnvironmentCertificateFailed
+        )
 
     persist_workflow(user=user, workflow_id=response.json()["workflow_id"])
 
@@ -1416,11 +1429,12 @@ def create_shared_bucket(
 @handle_api_error(
     "Shared Bucket Deletion",
     DeleteSharedBucketFailed,
-    lambda bucket_name: {"bucket_name": bucket_name},
+    lambda bucket_name, user=None: {"bucket_name": bucket_name},
 )
-def delete_shared_bucket(bucket_name: str):
+def delete_shared_bucket(bucket_name: str, user: User):
     response = api.delete_shared_bucket(
         bucket_name=bucket_name,
+        user_email=user.cloud_identity.email,
     )
     return response
 
@@ -1486,12 +1500,16 @@ def get_owned_shares_of_bucket(owner: User, shared_bucket_name: str):
 @handle_api_error(
     "Workflow Retrieval",
     GetWorkflowFailed,
-    lambda execution_resource_name: {
+    lambda execution_resource_name, user=None: {
         "execution_resource_name": execution_resource_name
     },
 )
-def get_execution(execution_resource_name) -> ApiWorkflow:
-    response = api.get_workflow(execution_resource_name)
+def get_execution(execution_resource_name, user: User) -> ApiWorkflow:
+    """A workflow's state; with `user`, the API checks it was started for them."""
+    response = api.get_workflow(
+        execution_resource_name,
+        user_email=user.cloud_identity.email,
+    )
     data = validated_json(response)
     if data:
         return deserialize_workflow_details(data)
@@ -1585,6 +1603,31 @@ def get_shared_bucket_content(
     )
     data = validated_json(response, expect=list, elements=dict)
     return deserialize_shared_bucket_objects(data)
+
+
+# The longest object name Cloud Storage accepts, in bytes.
+MAX_BUCKET_OBJECT_NAME_BYTES = 1024
+
+
+def parse_bucket_folder(path) -> Optional[str]:
+    """A folder of a shared bucket, as the file manager sends it.
+
+    The top level is "" (or no value). Any other folder is a prefix as the
+    bucket listing returns it: it ends with "/", has no "." or ".." segment
+    and no control character, and fits an object name. Returns the folder,
+    or None when the value is not one.
+    """
+    if path is None or path == "":
+        return ""
+    if not isinstance(path, str) or not path.endswith("/"):
+        return None
+    if len(path.encode("utf-8")) > MAX_BUCKET_OBJECT_NAME_BYTES:
+        return None
+    if any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in path):
+        return None
+    if any(segment in (".", "..") for segment in path[:-1].split("/")):
+        return None
+    return path
 
 
 @handle_api_error(
@@ -1725,25 +1768,119 @@ def get_datasets_monitoring_data() -> Iterable[DatasetsMonitoringEntry]:
     return deserialize_datasets_monitoring_data(data)
 
 
-@handle_api_error(
-    "Workspace Billing Account Update",
-    UpdateWorkspaceBillingAccountFailed,
-    lambda workspace_project_id, billing_account_id: {
-        "workspace_project_id": workspace_project_id,
-        "billing_account_id": billing_account_id,
-    },
-)
+BILLING_CHANGE_MESSAGES = {
+    "not_authorized": "You cannot change the billing account of this workspace.",
+    "not_found": "This workspace was not found.",
+    "ownership_check_unavailable": (
+        "The billing account could not be changed right now. Please try again later."
+    ),
+    "billing_changed": (
+        "The workspace's billing account has just changed; refresh and try again."
+    ),
+    "acting_user_required": (
+        "The billing account could not be changed. Please contact support."
+    ),
+}
+
+# What the user is told when the workbench API refuses an action on a
+# workspace or workbench, by the API's error code.
+API_REFUSAL_MESSAGES = {
+    "not_authorized": "Only the owner of this workspace can do this.",
+    "not_found": "This workspace or workbench no longer exists. Refresh the page.",
+    "ownership_check_unavailable": (
+        "The owner of this workspace could not be checked right now. "
+        "Please try again in a few minutes."
+    ),
+    "acting_user_required": "The request could not be completed. Please contact support.",
+    "billing_changed": (
+        "The workspace's billing account has just changed; refresh and try again."
+    ),
+}
+API_REFUSAL_FALLBACK = "The request failed. Please try again."
+
+
+def api_refusal_message(error: Exception) -> str:
+    """The text to show for an action the workbench API did not carry out."""
+    code = getattr(error, "api_error", None)
+    if code in API_REFUSAL_MESSAGES:
+        return API_REFUSAL_MESSAGES[code]
+    if getattr(error, "api_status", None) is None and str(error):
+        # Raised by the portal itself, with a message for the user.
+        return str(error)
+    return API_REFUSAL_FALLBACK
+
+
+def api_refusal_status(error: Exception) -> int:
+    """The HTTP status to answer with for that action."""
+    status = getattr(error, "api_status", None)
+    return status if isinstance(status, int) and 400 <= status < 600 else 502
+
+
 def update_workspace_billing_account(
-    workspace_project_id: str, billing_account_id: str
+    workspace_project_id: str, billing_account_id: str, user: User
 ):
-    response = api.update_workspace_billing_account(
-        workspace_project_id, billing_account_id
+    """Set the workspace's billing account.
+
+    With `user`, the API checks that the user owns the workspace, or is a
+    recorded collaborator connecting a billing account to a research
+    workspace that has none, and holds a role on the billing account.
+    Raises UpdateWorkspaceBillingAccountFailed with a message for the user
+    and the status to answer with: 403 not_authorized (the API's own
+    message), 404 not_found, 503 ownership_check_unavailable or a failed
+    request.
+    """
+    try:
+        response = api.update_workspace_billing_account(
+            workspace_project_id,
+            billing_account_id,
+            user_email=user.cloud_identity.email,
+        )
+    except requests.exceptions.RequestException as error:
+        logger.warning(
+            "Workspace billing change failed: workspace=%s", workspace_project_id
+        )
+        raise UpdateWorkspaceBillingAccountFailed(
+            BILLING_CHANGE_MESSAGES["ownership_check_unavailable"], status_code=503
+        ) from error
+    if response.ok:
+        return response
+
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+    data = data if isinstance(data, dict) else {}
+    code = data.get("error")
+    message = BILLING_CHANGE_MESSAGES.get(
+        code, BILLING_CHANGE_MESSAGES["ownership_check_unavailable"]
     )
-    return response
+    if code == "not_authorized" and isinstance(data.get("message"), str):
+        message = data["message"] or message
+    status_code = {
+        "not_authorized": 403,
+        "not_found": 404,
+        "billing_changed": 409,
+        "acting_user_required": 400,
+        "ownership_check_unavailable": 503,
+    }.get(code, 502)
+    logger.warning(
+        "Workspace billing change refused: status=%s code=%s workspace=%s",
+        response.status_code,
+        code,
+        workspace_project_id,
+    )
+    raise UpdateWorkspaceBillingAccountFailed(message, status_code=status_code)
+
+
+def _acting_email(user: User) -> str:
+    """The cloud identity email the API checks ownership against."""
+    return user.cloud_identity.email
 
 
 def get_workbench_collaborators(
-    workspace_project_id: str, service_account_name: str
+    workspace_project_id: str,
+    service_account_name: str,
+    user: User,
 ) -> list:
     """The workbench's collaborators. Raises WorkbenchCollaborationUnavailable
     when the API does not answer with the list."""
@@ -1751,6 +1888,7 @@ def get_workbench_collaborators(
         lambda: api.get_workbench_collaborators(
             workspace_project_id=workspace_project_id,
             service_account_name=service_account_name,
+            user_email=_acting_email(user),
         ),
         "collaborators",
         "The collaborators of this workbench could not be loaded. Please try again.",
@@ -1779,19 +1917,24 @@ def _read_collaboration(call_api, key: str, message: str) -> list:
 @handle_api_error(
     "Workbench Collaborator Addition",
     AddWorkbenchCollaboratorFailed,
-    lambda workspace_project_id, service_account_name, collaborator_email: {
+    lambda workspace_project_id, service_account_name, collaborator_email, user=None: {
         "workspace_project_id": workspace_project_id,
         "service_account_name": service_account_name,
         "collaborator_email": collaborator_email,
     },
 )
 def add_workbench_collaborator(
-    workspace_project_id: str, service_account_name: str, collaborator_email: str
+    workspace_project_id: str,
+    service_account_name: str,
+    collaborator_email: str,
+    user: User,
 ):
+    """With `user`, the API checks that user owns the workspace."""
     response = api.add_workbench_collaborators(
         workspace_project_id=workspace_project_id,
         service_account_name=service_account_name,
         collaborators=[collaborator_email],
+        user_email=_acting_email(user),
     )
     return response
 
@@ -1799,25 +1942,33 @@ def add_workbench_collaborator(
 @handle_api_error(
     "Workbench Collaborator Removal",
     RemoveWorkbenchCollaboratorFailed,
-    lambda workspace_project_id, service_account_name, collaborator_email: {
+    lambda workspace_project_id, service_account_name, collaborator_email, user=None: {
         "workspace_project_id": workspace_project_id,
         "service_account_name": service_account_name,
         "collaborator_email": collaborator_email,
     },
 )
 def remove_workbench_collaborator(
-    workspace_project_id: str, service_account_name: str, collaborator_email: str
+    workspace_project_id: str,
+    service_account_name: str,
+    collaborator_email: str,
+    user: User,
 ):
+    """With `user`, the API checks that user owns the workspace, or that the
+    user is removing themselves."""
     response = api.remove_workbench_collaborators(
         workspace_project_id=workspace_project_id,
         service_account_name=service_account_name,
         collaborators=[collaborator_email],
+        user_email=_acting_email(user),
     )
     return response
 
 
 def get_workbench_notifications(
-    workspace_project_id: str, service_account_name: str
+    workspace_project_id: str,
+    service_account_name: str,
+    user: User,
 ) -> list:
     """The workbench's notifications. Raises WorkbenchCollaborationUnavailable
     when the API does not answer with the list."""
@@ -1825,14 +1976,17 @@ def get_workbench_notifications(
         lambda: api.get_workbench_notifications(
             workspace_project_id=workspace_project_id,
             service_account_name=service_account_name,
+            user_email=_acting_email(user),
         ),
         "notifications",
         "The notifications of this workbench could not be loaded. Please try again.",
     )
 
 
-def mark_notification_as_viewed(notification_id: int) -> bool:
-    response = api.mark_notification_as_viewed(notification_id=notification_id)
+def mark_notification_as_viewed(notification_id: int, user: User) -> bool:
+    response = api.mark_notification_as_viewed(
+        notification_id=notification_id, user_email=_acting_email(user)
+    )
 
     if not response.ok:
         try:
@@ -1853,11 +2007,14 @@ def mark_notification_as_viewed(notification_id: int) -> bool:
 
 
 def clear_all_notifications(
-    workspace_project_id: str, service_account_name: str
+    workspace_project_id: str,
+    service_account_name: str,
+    user: User,
 ) -> bool:
     response = api.clear_all_notifications(
         workspace_project_id=workspace_project_id,
         service_account_name=service_account_name,
+        user_email=_acting_email(user),
     )
 
     if not response.ok:
@@ -1887,6 +2044,17 @@ def get_simplified_workspace(workspace_project_id: str, user: User):
     return deserialize_simplified_workspace(response.json())
 
 
+def can_write_shared_bucket(bucket_name: str, user: User) -> bool:
+    """Whether the user may upload to or delete from the bucket (owner or
+    read-write sharee), per the API. False when it cannot be determined."""
+    try:
+        bucket = get_shared_bucket(bucket_name, user)
+    except Exception:
+        logger.warning("Could not read shared bucket permissions", exc_info=True)
+        return False
+    return bool(bucket and (bucket.is_owner or bucket.is_admin))
+
+
 def get_shared_bucket(bucket_name: str, user: User):
     if not bucket_name:
         return
@@ -1896,3 +2064,404 @@ def get_shared_bucket(bucket_name: str, user: User):
         logger.error(f"GetSharedBucketFailed: {error_message}")
         raise GetSharedBucketFailed(error_message)
     return deserialize_shared_bucket_details([response.json()])[0]
+
+
+# Shared-bucket file download (export).
+#
+# The workbench API checks, copies and logs every download; the portal only
+# asks for it, the way it asks for a signed upload link, and shows the result.
+
+# Refusal codes the API returns, in the order a user is most likely to meet them.
+EXPORT_REFUSAL_CODES = (
+    "not_authorized",
+    "not_a_shared_bucket",
+    "not_found",
+    "format_not_allowed",
+    "signature_mismatch",
+    "content_refused",
+    "too_large",
+    "not_checkable",
+    "quota_exceeded",
+    "validation_failures_exceeded",
+    "export_busy",
+    "export_unavailable",
+)
+
+# Named in refusal messages only when the API cannot report its own settings.
+# The API's configuration is what decides; these mirror its defaults.
+DEFAULT_EXPORT_EXTENSIONS = (
+    ".pt",
+    ".pth",
+    ".safetensors",
+    ".onnx",
+    ".gguf",
+    ".h5",
+    ".keras",
+    ".tflite",
+    ".pkl",
+    ".joblib",
+    ".rds",
+)
+DEFAULT_EXPORT_MAX_BYTES = 5 * 1024**3
+
+EXPORT_SETTINGS_CACHE_KEY = "environment:shared-bucket-export-settings"
+EXPORT_SETTINGS_CACHE_SECONDS = 300
+EXPORT_SETTINGS_FALLBACK_CACHE_SECONDS = 60
+
+
+def format_byte_size(size: Optional[int]) -> str:
+    """A short human size, e.g. "5 GB" or "1.5 MB" (binary units)."""
+    if size is None:
+        return ""
+    value = float(size)
+    for unit in ("bytes", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            break
+        value /= 1024
+    if unit == "bytes":
+        return f"{int(value)} bytes"
+    return f"{value:.1f}".rstrip("0").rstrip(".") + f" {unit}"
+
+
+def _fallback_export_settings() -> ExportSettings:
+    # Settings that cannot be read mean download is reported as unavailable.
+    return ExportSettings(
+        enabled=False,
+        allowed_extensions=list(DEFAULT_EXPORT_EXTENSIONS),
+        max_bytes=DEFAULT_EXPORT_MAX_BYTES,
+    )
+
+
+def _parse_export_settings(data) -> Optional[ExportSettings]:
+    if not isinstance(data, dict):
+        return None
+    extensions = data.get("allowed_extensions")
+    max_bytes = data.get("max_bytes")
+    if not isinstance(extensions, list) or not isinstance(max_bytes, int):
+        return None
+    expiry = data.get("link_expiry_seconds")
+    return ExportSettings(
+        enabled=data.get("enabled") is True,
+        allowed_extensions=[str(extension) for extension in extensions],
+        max_bytes=max_bytes,
+        link_expiry_seconds=expiry if isinstance(expiry, int) else None,
+    )
+
+
+def get_export_settings() -> ExportSettings:
+    """Whether download is available, and its accepted formats and size cap,
+    as the API reports them.
+
+    Cached briefly. If the API cannot report them, download is shown as
+    unavailable (no Download buttons); the API still decides every request.
+    """
+    cached = cache.get(EXPORT_SETTINGS_CACHE_KEY)
+    if cached is not None:
+        return cached
+    export_settings = None
+    try:
+        response = api.get_export_settings()
+        if response.ok:
+            export_settings = _parse_export_settings(response.json())
+    except Exception:
+        logger.warning("Could not read the export settings from the API", exc_info=True)
+    if export_settings is None:
+        cache.set(
+            EXPORT_SETTINGS_CACHE_KEY,
+            _fallback_export_settings(),
+            EXPORT_SETTINGS_FALLBACK_CACHE_SECONDS,
+        )
+        return _fallback_export_settings()
+    cache.set(EXPORT_SETTINGS_CACHE_KEY, export_settings, EXPORT_SETTINGS_CACHE_SECONDS)
+    return export_settings
+
+
+def export_help_context() -> dict:
+    """Template values for the download help line."""
+    export_settings = get_export_settings()
+    return {
+        "export_enabled": export_settings.enabled,
+        "export_formats": ", ".join(export_settings.allowed_extensions),
+        "export_max_size": format_byte_size(export_settings.max_bytes),
+    }
+
+
+# Seconds after which a request that timed out on the portal side is worth
+# repeating: the API keeps preparing the file, and a repeat request for the
+# same file version is answered from that copy.
+EXPORT_TIMEOUT_RETRY_SECONDS = 60
+
+
+def _wait_text(seconds: int) -> str:
+    if seconds < 60:
+        return f"about {seconds} seconds"
+    minutes = -(-seconds // 60)
+    return "about a minute" if minutes == 1 else f"about {minutes} minutes"
+
+
+# What a refusal's detail means for the user, by the detail's opening words.
+# The API may include a detail with content_refused and not_checkable; a
+# detail it does not send, or one not listed here, leaves the code's message.
+R_MODEL_DATA_MESSAGE = (
+    "This R object keeps data inside it. Fitted R models commonly keep their "
+    'training data; remove it before saving (see "R models" in the help above).'
+)
+EXPORT_DETAIL_MESSAGES = (
+    (
+        "too much text in the file",
+        "This file carries more text than a model file of this type normally does.",
+    ),
+    ("rows of values found in the text", "This file contains rows of data."),
+    ("text found in the payload", "This file's weights contain text."),
+    ("text found in the array data", "This file's weights contain text."),
+    ("holds a data.frame", R_MODEL_DATA_MESSAGE),
+    ("holds a tbl_df", R_MODEL_DATA_MESSAGE),
+    ("holds a tbl", R_MODEL_DATA_MESSAGE),
+    ("holds a data.table", R_MODEL_DATA_MESSAGE),
+    ("holds a data frame", R_MODEL_DATA_MESSAGE),
+    ("a list of equal-length vectors", R_MODEL_DATA_MESSAGE),
+    ("top-level object has no class attribute", "Save the fitted model object itself."),
+    ("holds a table-shaped array", "Save the model alone, without training data."),
+)
+
+
+def export_detail_message(detail) -> Optional[str]:
+    """The text for a refusal detail the API sent, if it is a known one."""
+    if not isinstance(detail, str):
+        return None
+    for opening, message in EXPORT_DETAIL_MESSAGES:
+        if detail.startswith(opening):
+            return message
+    return None
+
+
+def export_refusal_message(
+    code: str,
+    export_settings: Optional[ExportSettings] = None,
+    retry_after_seconds: Optional[int] = None,
+) -> str:
+    """The text shown to the user for a refusal code."""
+    export_settings = export_settings or get_export_settings()
+    formats = ", ".join(export_settings.allowed_extensions)
+    max_size = format_byte_size(export_settings.max_bytes)
+    if code == "not_authorized":
+        return "You do not have access to this bucket."
+    if code == "not_a_shared_bucket":
+        return "Files can only be downloaded from shared buckets."
+    if code == "not_found":
+        return (
+            "The file no longer exists or has changed since the list was loaded. "
+            "Refresh the list and try again."
+        )
+    if code == "format_not_allowed":
+        return f"This file type cannot be downloaded. Accepted formats: {formats}."
+    if code == "signature_mismatch":
+        return (
+            "The file's content does not match its file type, so it cannot be "
+            "downloaded. Save the model in one of the accepted formats and try again."
+        )
+    if code == "content_refused":
+        return (
+            "This file looks like data rather than a trained model, so it cannot "
+            "be downloaded. A fitted R model that keeps its training data is "
+            'refused too; see "R models" in the help above.'
+        )
+    if code == "not_checkable":
+        return (
+            "This file could not be checked for export; contact support if it is "
+            "a model you need."
+        )
+    if code == "too_large":
+        return f"The file is larger than the download limit of {max_size} per file."
+    if code == "quota_exceeded":
+        wait = ""
+        if isinstance(retry_after_seconds, int) and retry_after_seconds > 0:
+            minutes = max(1, -(-retry_after_seconds // 60))
+            wait = f" Try again in about {minutes} minute{'s' if minutes != 1 else ''}."
+        return (
+            f"You have reached the download limit for now.{wait or ' Try again later.'}"
+        )
+    if code == "validation_failures_exceeded":
+        wait = (
+            f" Try again in {_wait_text(retry_after_seconds)}."
+            if isinstance(retry_after_seconds, int) and retry_after_seconds > 0
+            else ""
+        )
+        return f"Too many of your files could not be checked; try again later.{wait}"
+    if code == "export_busy":
+        # No validation slot was free; asking again is safe.
+        wait = (
+            f" ({_wait_text(retry_after_seconds)})"
+            if isinstance(retry_after_seconds, int) and retry_after_seconds > 0
+            else ""
+        )
+        return f"Exports are busy right now; try again in a moment{wait}."
+    if is_export_retryable(code, retry_after_seconds):
+        # The API is still preparing this file; asking again is safe.
+        return (
+            "The file is being prepared for download. Try again in a moment "
+            f"({_wait_text(retry_after_seconds)})."
+        )
+    return (
+        "Download is not available right now. Please try again later or contact "
+        f"{get_support_email()}."
+    )
+
+
+def request_shared_bucket_export(
+    bucket_name: str,
+    full_path: str,
+    user: User,
+    generation: Optional[int] = None,
+):
+    """Ask the API for a download link to one file in a shared bucket.
+
+    Returns an ExportLink, or an ExportRefusal carrying the API's refusal code
+    and the text to show. The API authorises the user, checks the file, keeps
+    a copy and records the request; the link is for that copy.
+    """
+    try:
+        response = api.export_shared_bucket_file(
+            bucket_name=bucket_name,
+            full_path=full_path,
+            user_email=user.cloud_identity.email,
+            generation=generation,
+        )
+    except requests.exceptions.Timeout:
+        # The API carries on preparing the file; a repeat request is answered
+        # from the same copy.
+        logger.warning(
+            "Shared bucket download request timed out: bucket=%s", bucket_name
+        )
+        return ExportRefusal(
+            code="export_unavailable",
+            message=export_refusal_message(
+                "export_unavailable",
+                retry_after_seconds=EXPORT_TIMEOUT_RETRY_SECONDS,
+            ),
+            retry_after_seconds=EXPORT_TIMEOUT_RETRY_SECONDS,
+            status=503,
+        )
+    except Exception:
+        logger.exception(
+            "Shared bucket download request failed: bucket=%s", bucket_name
+        )
+        return ExportRefusal(
+            code="export_unavailable",
+            message=export_refusal_message("export_unavailable"),
+            status=503,
+        )
+
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        data = {}
+
+    if response.ok and data.get("signed_url"):
+        return ExportLink(
+            signed_url=data["signed_url"],
+            filename=data.get("filename") or full_path.rsplit("/", 1)[-1],
+            export_id=data.get("export_id"),
+            size=data.get("size"),
+            format=data.get("format"),
+            expires_in=data.get("expires_in"),
+        )
+
+    code = data.get("error")
+    if code not in EXPORT_REFUSAL_CODES:
+        code = "export_unavailable"
+    retry_after = data.get("retry_after_seconds")
+    if not isinstance(retry_after, int):
+        retry_after = _retry_after_header(response)
+    status = response.status_code if 400 <= response.status_code < 600 else 502
+    if is_export_retryable(code, retry_after):
+        logger.info(
+            "Shared bucket download to be tried again: code=%s export_id=%s bucket=%s",
+            code,
+            data.get("export_id"),
+            bucket_name,
+        )
+    else:
+        logger.warning(
+            "Shared bucket download refused: code=%s status=%s export_id=%s bucket=%s",
+            code,
+            response.status_code,
+            data.get("export_id"),
+            bucket_name,
+        )
+    message = export_refusal_message(code, retry_after_seconds=retry_after)
+    if code in ("content_refused", "not_checkable"):
+        message = export_detail_message(data.get("detail")) or message
+    return ExportRefusal(
+        code=code,
+        message=message,
+        export_id=data.get("export_id"),
+        retry_after_seconds=retry_after if isinstance(retry_after, int) else None,
+        status=status,
+    )
+
+
+def parse_export_request(full_path, generation) -> Tuple[Optional[str], Optional[int]]:
+    """Validate the file path and generation a page sent; (None, None) if invalid."""
+    if not isinstance(full_path, str) or not full_path or full_path.endswith("/"):
+        return None, None
+    if generation in (None, ""):
+        return full_path, None
+    try:
+        generation = int(generation)
+    except (TypeError, ValueError):
+        return None, None
+    if generation <= 0:
+        return None, None
+    return full_path, generation
+
+
+def _retry_after_header(response) -> Optional[int]:
+    """The Retry-After header in seconds, when the response carries one."""
+    try:
+        value = int(response.headers.get("Retry-After"))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def is_export_retryable(code, retry_after_seconds) -> bool:
+    """Whether an answer means "try again" rather than a refusal: exports are
+    busy (export_busy), or the API is still preparing this file
+    (export_unavailable with a wait)."""
+    if code == "export_busy":
+        return True
+    return (
+        code == "export_unavailable"
+        and isinstance(retry_after_seconds, int)
+        and retry_after_seconds > 0
+    )
+
+
+def export_result_payload(result) -> Tuple[dict, int]:
+    """JSON body and HTTP status for a view to return.
+
+    A "try again" answer carries "retry": true, so the page shows it as a
+    notice, not as a refusal.
+    """
+    if isinstance(result, ExportLink):
+        return {
+            "signed_url": result.signed_url,
+            "filename": result.filename,
+            "export_id": result.export_id,
+            "size": result.size,
+            "format": result.format,
+            "expires_in": result.expires_in,
+        }, 200
+    payload = {
+        "error": result.code,
+        "message": result.message,
+        "export_id": result.export_id,
+    }
+    if result.retry_after_seconds is not None:
+        payload["retry_after_seconds"] = result.retry_after_seconds
+    if is_export_retryable(result.code, result.retry_after_seconds):
+        payload["retry"] = True
+    return payload, result.status

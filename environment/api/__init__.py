@@ -86,8 +86,13 @@ def get_workspace_list(email: str) -> Request:
 
 
 @api_request
-def list_quotas_data(workspace_project_id: str) -> Request:
-    return Request("GET", url=f"/workspace/quotas/{workspace_project_id}")
+def list_quotas_data(
+    workspace_project_id: str, user_email: Optional[str] = None
+) -> Request:
+    params = {"user_email": user_email} if user_email else None
+    return Request(
+        "GET", url=f"/workspace/quotas/{workspace_project_id}", params=params
+    )
 
 
 @api_request
@@ -220,8 +225,9 @@ def renew_environment_certificate(
 
 
 @api_request
-def get_workflow(workflow_id: str) -> Request:
-    return Request("GET", url=f"/workflow/{workflow_id}")
+def get_workflow(workflow_id: str, user_email: Optional[str] = None) -> Request:
+    params = {"user_email": user_email} if user_email else None
+    return Request("GET", url=f"/workflow/{workflow_id}", params=params)
 
 
 @api_request
@@ -272,8 +278,10 @@ def create_shared_bucket(
 
 
 @api_request
-def delete_shared_bucket(bucket_name: str) -> Request:
+def delete_shared_bucket(bucket_name: str, user_email: Optional[str] = None) -> Request:
     json = {"bucket_name": bucket_name}
+    if user_email:
+        json["user_email"] = user_email
     return Request("DELETE", url="/sharing/bucket/delete", json=json)
 
 
@@ -318,6 +326,28 @@ def generate_signed_url(
         "user_email": user_email,
     }
     return Request("POST", url="/sharing/bucket/generate_signed_url", json=json)
+
+
+@api_request
+def export_shared_bucket_file(
+    bucket_name: str,
+    full_path: str,
+    user_email: str,
+    generation: Optional[int] = None,
+) -> Request:
+    json = {
+        "bucket_name": bucket_name,
+        "full_path": full_path,
+        "user_email": user_email,
+    }
+    if generation is not None:
+        json["generation"] = generation
+    return Request("POST", url="/sharing/bucket/export", json=json)
+
+
+@api_request
+def get_export_settings() -> Request:
+    return Request("GET", url="/sharing/export/settings")
 
 
 @api_request
@@ -402,12 +432,16 @@ def remove_roles_from_cloud_group(group_name: str, role_list: list) -> Request:
 
 @api_request
 def update_workspace_billing_account(
-    workspace_project_id: str, billing_account_id: str
+    workspace_project_id: str,
+    billing_account_id: str,
+    user_email: Optional[str] = None,
 ) -> Request:
     json = {
         "workspace_project_id": workspace_project_id,
         "billing_account_id": billing_account_id,
     }
+    if user_email:
+        json["user_email"] = user_email
     return Request("POST", url="/workspace/update_billing", json=json)
 
 
@@ -415,15 +449,15 @@ def update_workspace_billing_account(
 def get_workbench_collaborators(
     workspace_project_id: str,
     service_account_name: str,
+    user_email: Optional[str] = None,
 ) -> Request:
-    return Request(
-        "GET",
-        url="/workbench/collaborators",
-        params={
-            "workspace_project_id": workspace_project_id,
-            "service_account_name": service_account_name,
-        },
-    )
+    params = {
+        "workspace_project_id": workspace_project_id,
+        "service_account_name": service_account_name,
+    }
+    if user_email:
+        params["user_email"] = user_email
+    return Request("GET", url="/workbench/collaborators", params=params)
 
 
 @api_request
@@ -431,12 +465,15 @@ def add_workbench_collaborators(
     workspace_project_id: str,
     service_account_name: str,
     collaborators: list[str],
+    user_email: Optional[str] = None,
 ) -> Request:
     json = {
         "workspace_project_id": workspace_project_id,
         "service_account_name": service_account_name,
         "collaborators": collaborators,
     }
+    if user_email:
+        json["user_email"] = user_email
     return Request("POST", url="/workbench/collaborators", json=json)
 
 
@@ -445,12 +482,15 @@ def remove_workbench_collaborators(
     workspace_project_id: str,
     service_account_name: str,
     collaborators: list[str],
+    user_email: Optional[str] = None,
 ) -> Request:
     json = {
         "workspace_project_id": workspace_project_id,
         "service_account_name": service_account_name,
         "collaborators": collaborators,
     }
+    if user_email:
+        json["user_email"] = user_email
     return Request("DELETE", url="/workbench/collaborators", json=json)
 
 
@@ -458,22 +498,26 @@ def remove_workbench_collaborators(
 def get_workbench_notifications(
     workspace_project_id: str,
     service_account_name: str,
+    user_email: Optional[str] = None,
 ) -> Request:
-    return Request(
-        "GET",
-        url="/workbench/notifications",
-        params={
-            "workspace_project_id": workspace_project_id,
-            "service_account_name": service_account_name,
-        },
-    )
+    params = {
+        "workspace_project_id": workspace_project_id,
+        "service_account_name": service_account_name,
+    }
+    if user_email:
+        params["user_email"] = user_email
+    return Request("GET", url="/workbench/notifications", params=params)
 
 
 @api_request
-def mark_notification_as_viewed(notification_id: int) -> Request:
+def mark_notification_as_viewed(
+    notification_id: int, user_email: Optional[str] = None
+) -> Request:
     json = {
         "notification_id": notification_id,
     }
+    if user_email:
+        json["user_email"] = user_email
     return Request("POST", url="/workbench/mark-notification-viewed", json=json)
 
 
@@ -481,11 +525,14 @@ def mark_notification_as_viewed(notification_id: int) -> Request:
 def clear_all_notifications(
     workspace_project_id: str,
     service_account_name: str,
+    user_email: Optional[str] = None,
 ) -> Request:
     json = {
         "workspace_project_id": workspace_project_id,
         "service_account_name": service_account_name,
     }
+    if user_email:
+        json["user_email"] = user_email
     return Request("DELETE", url="/workbench/notifications", json=json)
 
 

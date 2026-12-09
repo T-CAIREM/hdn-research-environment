@@ -36,6 +36,7 @@ from environment.exceptions import (
     InvitationNotAvailable,
     InvitedUserIsAccountOwner,
     RenewEnvironmentCertificateFailed,
+    UpdateWorkspaceBillingAccountFailed,
     WorkbenchCollaborationUnavailable,
     AccessRevocationFailed,
 )
@@ -224,7 +225,7 @@ def research_environments_partial(request):
         except ownership.TargetNotFound:
             execution_resource_name = None
     if execution_resource_name:
-        workflow = services.get_execution(execution_resource_name)
+        workflow = services.get_execution(execution_resource_name, user=request.user)
         success = workflow.status == WorkflowStatus.SUCCESS
         workflow_state_context = {
             "recent_workflow": workflow,
@@ -389,10 +390,9 @@ def create_research_environment(request, workspace_id):
                         "Workbench creation has been started - it takes between 3 and 10 minutes based on the selected configuration.",
                     )
                     return redirect("research_environments")
-                except (
-                    EnvironmentCreationFailed,
-                    services.PublishedProjectAccessFailed,
-                ) as e:
+                except EnvironmentCreationFailed as e:
+                    messages.error(request, services.api_refusal_message(e))
+                except services.PublishedProjectAccessFailed as e:
                     messages.error(request, str(e))
             else:
                 messages.error(
@@ -477,7 +477,7 @@ def create_shared_bucket(request, workspace_id):
                 # Capture bucket creation failure and add as message
                 messages.error(
                     request,
-                    f"Failed to create shared bucket. Please contact {get_support_email()} for assistance. Error: {str(e)}",
+                    f"Failed to create shared bucket. Please contact {get_support_email()} for assistance. Error: {services.api_refusal_message(e)}",
                 )
     else:
         form = CreateSharedBucketForm(
@@ -644,6 +644,8 @@ def manage_shared_bucket(request, shared_workspace_name, shared_bucket_name):
         "pending_shares": pending_shares,
         "consumed_shares": consumed_shares,
         "bucket_content": bucket_content,
+        "can_write": True,
+        **services.export_help_context(),
     }
 
     return render(request, "environment/manage_shared_bucket.html", context)
@@ -665,8 +667,9 @@ def manage_shared_bucket_files(request, shared_workspace_name, shared_bucket_nam
             shared_workspace_name=shared_workspace_name,
             shared_bucket_name=shared_bucket_name,
         )
-    if not bucket.is_admin:
-        raise Http404()
+    # Every sharee may list and download; only read-write sharees may change
+    # the bucket's contents.
+    can_write = bucket.is_admin is True
 
     bucket_content = services.get_shared_bucket_content(
         shared_bucket_name, request.user
@@ -690,6 +693,8 @@ def manage_shared_bucket_files(request, shared_workspace_name, shared_bucket_nam
         "shared_workspace_name": shared_workspace_name,
         "bucket_content": bucket_content,
         "workspace_has_errors": workspace_has_errors,
+        "can_write": can_write,
+        **services.export_help_context(),
     }
 
     return render(request, "environment/manage_shared_bucket_files.html", context)
@@ -753,6 +758,7 @@ def leave_shared_environment(request):
         workspace_project_id=workbench.workspace_name,
         service_account_name=workbench.service_account_name,
         collaborator_email=request.user.cloud_identity.email,
+        user=request.user,
     )
     return JsonResponse({})
 
@@ -803,17 +809,14 @@ def change_environment_machine_type(request):
     workbench = ownership.workbench(
         request, data.get("gcp_project_id"), instance_name=data.get("instance_name")
     )
-    try:
-        services.change_environment_machine_type(
-            user=request.user,
-            workspace_project_id=workbench.workspace_name,
-            machine_type=data.get("machine_type"),
-            workbench_type=workbench.type.value,
-            workbench_resource_id=workbench.gcp_identifier,
-        )
-        return JsonResponse({})
-    except ChangeEnvironmentInstanceTypeFailed as e:
-        return JsonResponse({"error": str(e)}, status=500)
+    services.change_environment_machine_type(
+        user=request.user,
+        workspace_project_id=workbench.workspace_name,
+        machine_type=data.get("machine_type"),
+        workbench_type=workbench.type.value,
+        workbench_resource_id=workbench.gcp_identifier,
+    )
+    return JsonResponse({})
 
 
 @require_DELETE
@@ -843,15 +846,12 @@ def renew_environment_certificate(request):
     workbench = ownership.workbench(
         request, data.get("gcp_project_id"), instance_name=data.get("instance_name")
     )
-    try:
-        services.renew_environment_certificate(
-            user=request.user,
-            workspace_project_id=workbench.workspace_name,
-            workbench_resource_id=workbench.gcp_identifier,
-        )
-        return JsonResponse({})
-    except RenewEnvironmentCertificateFailed as e:
-        return JsonResponse({"error": str(e)}, status=500)
+    services.renew_environment_certificate(
+        user=request.user,
+        workspace_project_id=workbench.workspace_name,
+        workbench_resource_id=workbench.gcp_identifier,
+    )
+    return JsonResponse({})
 
 
 @login_required
@@ -900,6 +900,7 @@ def manage_collaborative_environment(
                         workspace_project_id=workspace_project_id,
                         service_account_name=service_account_name,
                         collaborator_email=collaborator_email,
+                        user=request.user,
                     )
                     return redirect(request.path)
                 except services.PublishedProjectAccessFailed as e:
@@ -912,6 +913,7 @@ def manage_collaborative_environment(
                     workspace_project_id=workspace_project_id,
                     service_account_name=service_account_name,
                     collaborator_email=collaborator_email,
+                    user=request.user,
                 )
                 return redirect(request.path)
 
@@ -923,6 +925,7 @@ def manage_collaborative_environment(
                         workspace_project_id,
                         service_account_name,
                         notification_id,
+                        user=request.user,
                     )
                 except WorkbenchCollaborationUnavailable as error:
                     if request.headers.get("X-Requested-With") == "XMLHttpRequest":
@@ -933,7 +936,9 @@ def manage_collaborative_environment(
                     return redirect(request.path)
                 if not is_own:
                     raise Http404()
-                success = services.mark_notification_as_viewed(notification_id)
+                success = services.mark_notification_as_viewed(
+                    notification_id, user=request.user
+                )
                 if request.headers.get("X-Requested-With") == "XMLHttpRequest":
                     return JsonResponse({"success": success})
                 return redirect(request.path)
@@ -942,6 +947,7 @@ def manage_collaborative_environment(
             success = services.clear_all_notifications(
                 workspace_project_id=workspace_project_id,
                 service_account_name=service_account_name,
+                user=request.user,
             )
             if request.headers.get("X-Requested-With") == "XMLHttpRequest":
                 return JsonResponse({"success": success})
@@ -952,6 +958,7 @@ def manage_collaborative_environment(
         collaborators = services.get_workbench_collaborators(
             workspace_project_id=workspace_project_id,
             service_account_name=service_account_name,
+            user=request.user,
         )
     except WorkbenchCollaborationUnavailable as error:
         collaborators_error = str(error)
@@ -961,6 +968,7 @@ def manage_collaborative_environment(
         notifications = services.get_workbench_notifications(
             workspace_project_id=workspace_project_id,
             service_account_name=service_account_name,
+            user=request.user,
         )
     except WorkbenchCollaborationUnavailable as error:
         notifications_error = str(error)
@@ -1011,13 +1019,14 @@ def delete_shared_workspace(request):
 @require_DELETE
 @login_required
 @cloud_identity_required
+@ownership.json_target_errors
 def delete_shared_bucket(request):
     data = json.loads(request.body)
     bucket_name = data.get("bucket_name")
     shared_workspaces_list = services.get_shared_workspaces_list(request.user)
     if not services.is_shared_bucket_owner(shared_workspaces_list, bucket_name):
         raise Http404()
-    services.delete_shared_bucket(bucket_name=bucket_name)
+    services.delete_shared_bucket(bucket_name=bucket_name, user=request.user)
     return JsonResponse({})
 
 
@@ -1028,7 +1037,7 @@ def delete_shared_bucket(request):
 def check_execution_status(request):
     workflow = ownership.execution(request, request.GET.get("execution_resource_name"))
     execution = services.get_execution(
-        execution_resource_name=workflow.execution_resource_name
+        execution_resource_name=workflow.execution_resource_name, user=request.user
     )
     finished = execution.status != WorkflowStatus.IN_PROGRESS
     if finished:
@@ -1063,7 +1072,9 @@ def generate_signed_url(request, bucket_name):
 @login_required
 @cloud_identity_required
 def get_shared_bucket_content(request, bucket_name):
-    subdir = request.GET.get("subdir")
+    subdir = services.parse_bucket_folder(request.GET.get("subdir"))
+    if subdir is None:
+        return HttpResponse("Invalid folder.", status=400)
     bucket_content = services.get_shared_bucket_content(
         bucket_name=bucket_name, subdir=subdir, user=request.user
     )
@@ -1073,6 +1084,8 @@ def get_shared_bucket_content(request, bucket_name):
         "bucket_content": bucket_content,
         "current_dir_path": subdir,
         "parent_dir": parent_subbed_dir[0] if parent_subbed_dir[1] else "",
+        "can_write": services.can_write_shared_bucket(bucket_name, request.user),
+        **services.export_help_context(),
     }
     return render(request, "environment/shared_bucket_files.html", context=context)
 
@@ -1080,15 +1093,43 @@ def get_shared_bucket_content(request, bucket_name):
 @require_POST
 @login_required
 @cloud_identity_required
+def export_shared_bucket_file(request, bucket_name):
+    """Ask the API for a download link to one file, like the upload link above."""
+    full_path, generation = services.parse_export_request(
+        request.POST.get("full_path"), request.POST.get("generation")
+    )
+    if full_path is None:
+        return JsonResponse(
+            {
+                "error": "not_found",
+                "message": services.export_refusal_message("not_found"),
+                "export_id": None,
+            },
+            status=400,
+        )
+    result = services.request_shared_bucket_export(
+        bucket_name=bucket_name,
+        full_path=full_path,
+        user=request.user,
+        generation=generation,
+    )
+    payload, status = services.export_result_payload(result)
+    return JsonResponse(payload, status=status)
+
+
+@require_POST
+@login_required
+@cloud_identity_required
 def create_shared_bucket_directory(request, bucket_name):
     data = ownership.json_body(request)
-    if not isinstance(data.get("parent_path"), str):
+    parent_path = services.parse_bucket_folder(data.get("parent_path"))
+    if parent_path is None:
         return JsonResponse({"error": "Invalid folder."}, status=400)
     if not isinstance(data.get("directory_name"), str) or not data["directory_name"]:
         return JsonResponse({"error": "Missing folder name."}, status=400)
     services.create_shared_bucket_directory(
         bucket_name=bucket_name,
-        parent_path=data["parent_path"],
+        parent_path=parent_path,
         directory_name=data["directory_name"],
         user=request.user,
     )
@@ -1114,7 +1155,9 @@ def get_quotas(request, workspace_project_id):
     workspace_project_id = ownership.workspace(
         request, workspace_project_id, role=ownership.OWNER
     ).gcp_project_id
-    quotas_data_list = services.list_quotas_data(workspace_project_id)
+    quotas_data_list = services.list_quotas_data(
+        workspace_project_id, user=request.user
+    )
     context = {"quotas": quotas_data_list, "workspace_project_id": workspace_project_id}
 
     return render(request, "environment/quotas_list.html", context, status=200)
@@ -1344,9 +1387,8 @@ def update_workspace_billing_account(
 ):
     try:
         # A workspace the user owns, or a member's workspace without billing.
-        workspace_project_id = ownership.billable_workspace(
-            request, workspace_project_id
-        ).gcp_project_id
+        billable = ownership.billable_workspace(request, workspace_project_id)
+        workspace_project_id = billable.gcp_project_id
     except (ownership.TargetNotFound, ownership.OwnershipListsUnavailable):
         # Raised errors are rendered by try_except_context_decorator; redirect
         # with a message instead so the refusal is explicit.
@@ -1363,10 +1405,15 @@ def update_workspace_billing_account(
             billing_accounts_list=billing_accounts_list,
         )
         if form.is_valid():
-            services.update_workspace_billing_account(
-                form.cleaned_data["workspace_project_id"],
-                form.cleaned_data["billing_account_id"],
-            )
+            try:
+                services.update_workspace_billing_account(
+                    form.cleaned_data["workspace_project_id"],
+                    form.cleaned_data["billing_account_id"],
+                    user=ownership.billing_check_user(request, billable),
+                )
+            except UpdateWorkspaceBillingAccountFailed as error:
+                messages.error(request, str(error))
+                return redirect("research_environments")
             messages.success(
                 request,
                 f"Billing account updated for workspace {workspace_project_id}",

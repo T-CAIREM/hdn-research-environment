@@ -72,6 +72,11 @@
   </div>
 </div>
 
+{# Read by the script below; values are never written into the script itself. #}
+<div id="environment-status-poll" hidden data-interval-ms="{{ environment_poll_interval_ms|default:30000 }}">
+  {% for workflow in workflows %}<span class="in-progress-execution" data-execution="{{ workflow.execution_resource_name }}"></span>{% endfor %}
+</div>
+
 <script>
     $(document).on('show.bs.modal', '.modal', function () {
       isModalOpen = true;
@@ -98,9 +103,12 @@
         window.environmentStatusPoll = null;
       }
 
-      const inProgressExecutions = [
-        {% for workflow in workflows %}"{{ workflow.execution_resource_name }}",{% endfor %}
-      ];
+      const pollSettings = document.getElementById("environment-status-poll");
+      const inProgressExecutions = Array.from(
+        pollSettings.querySelectorAll(".in-progress-execution"),
+        element => element.dataset.execution
+      );
+      const pollIntervalMs = parseInt(pollSettings.dataset.intervalMs, 10) || 30000;
 
       if (inProgressExecutions.length === 0) return;
 
@@ -108,6 +116,6 @@
       window.environmentStatusPoll = setInterval(function () {
         if (isModalOpen) return;
         inProgressExecutions.forEach(pollExecutionStatus);
-      }, {{ environment_poll_interval_ms|default:30000 }});
+      }, pollIntervalMs);
     })();
 </script>

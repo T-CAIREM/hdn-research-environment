@@ -849,17 +849,16 @@ class CreateSharedBucketTestCase(TestCase):
 
 class DeleteSharedBucketTestCase(TestCase):
     @patch("environment.api.delete_shared_bucket")
-    def test_deletes_bucket_with_correct_params(self, mock_delete_bucket):
-        mock_response = Mock()
-        mock_delete_bucket.return_value = mock_response
+    def test_sends_acting_user_email(self, mock_delete_bucket):
+        user = Mock()
+        user.cloud_identity.email = "owner@example.com"
 
-        result = delete_shared_bucket(bucket_name="abc-bucket")
+        delete_shared_bucket(bucket_name="abc-bucket", user=user)
 
         mock_delete_bucket.assert_called_once_with(
             bucket_name="abc-bucket",
+            user_email="owner@example.com",
         )
-
-        self.assertIs(result, mock_response)
 
 
 class CheckCollaboratorProjectAccessTestCase(TestCase):
@@ -1010,6 +1009,10 @@ class CheckCollaboratorProjectAccessDatabaseTestCase(TestCase):
         self.assertTrue(result)
 
 
+ACTING_USER = Mock()
+ACTING_USER.cloud_identity.email = "acting@cloud.example.com"
+
+
 class GetWorkbenchCollaboratorsTestCase(TestCase):
     @patch("environment.api.get_workbench_collaborators")
     def test_returns_collaborators_when_ok(self, mock_get_workbench_collaborators):
@@ -1026,11 +1029,13 @@ class GetWorkbenchCollaboratorsTestCase(TestCase):
         result = get_workbench_collaborators(
             workspace_project_id="proj-abc",
             service_account_name="sa-abc",
+            user=ACTING_USER,
         )
 
         mock_get_workbench_collaborators.assert_called_once_with(
             workspace_project_id="proj-abc",
             service_account_name="sa-abc",
+            user_email="acting@cloud.example.com",
         )
         self.assertEqual(
             result,
@@ -1062,6 +1067,7 @@ class GetWorkbenchCollaboratorsTestCase(TestCase):
                 get_workbench_collaborators(
                     workspace_project_id="proj-abc",
                     service_account_name="sa-abc",
+                    user=ACTING_USER,
                 )
 
     @patch(
@@ -1071,7 +1077,9 @@ class GetWorkbenchCollaboratorsTestCase(TestCase):
     def test_notifications_that_cannot_be_read_are_raised(self, _mock):
         with self.assertRaises(WorkbenchCollaborationUnavailable):
             get_workbench_notifications(
-                workspace_project_id="proj-abc", service_account_name="sa-abc"
+                workspace_project_id="proj-abc",
+                service_account_name="sa-abc",
+                user=ACTING_USER,
             )
 
 
@@ -1085,12 +1093,14 @@ class AddWorkbenchCollaboratorTestCase(TestCase):
             workspace_project_id="proj-abc",
             service_account_name="sa-abc",
             collaborator_email="user@healthdatanexus.ai",
+            user=ACTING_USER,
         )
 
         mock_add_workbench_collaborators.assert_called_once_with(
             workspace_project_id="proj-abc",
             service_account_name="sa-abc",
             collaborators=["user@healthdatanexus.ai"],
+            user_email="acting@cloud.example.com",
         )
 
         self.assertIs(result, mock_response)
@@ -1106,12 +1116,14 @@ class RemoveWorkbenchCollaboratorTestCase(TestCase):
             workspace_project_id="proj-abc",
             service_account_name="sa-abc",
             collaborator_email="user@healthdatanexus.ai",
+            user=ACTING_USER,
         )
 
         mock_api.assert_called_once_with(
             workspace_project_id="proj-abc",
             service_account_name="sa-abc",
             collaborators=["user@healthdatanexus.ai"],
+            user_email="acting@cloud.example.com",
         )
 
         self.assertIs(result, mock_response)

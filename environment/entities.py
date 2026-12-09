@@ -212,6 +212,39 @@ class SharedBucketObject:
     full_path: str
     size: str = None
     modification_time: str = None
+    # Export fields from the API listing. Absent from older API versions, in
+    # which case nothing is marked as downloadable.
+    size_bytes: Optional[int] = None
+    generation: Optional[int] = None
+    exportable: bool = False
+    export_refusal: Optional[str] = None
+
+
+@dataclass
+class ExportSettings:
+    enabled: bool
+    allowed_extensions: List[str]
+    max_bytes: int
+    link_expiry_seconds: Optional[int] = None
+
+
+@dataclass
+class ExportLink:
+    signed_url: str
+    filename: str
+    export_id: Optional[str] = None
+    size: Optional[int] = None
+    format: Optional[str] = None
+    expires_in: Optional[int] = None
+
+
+@dataclass
+class ExportRefusal:
+    code: str
+    message: str
+    export_id: Optional[str] = None
+    retry_after_seconds: Optional[int] = None
+    status: int = 400
 
 
 @dataclass
