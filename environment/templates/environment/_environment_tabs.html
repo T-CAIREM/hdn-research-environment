@@ -75,6 +75,7 @@
 {# Read by the script below; values are never written into the script itself. #}
 <div id="environment-status-poll" hidden data-interval-ms="{{ environment_poll_interval_ms|default:30000 }}">
   {% for workflow in workflows %}<span class="in-progress-execution" data-execution="{{ workflow.execution_resource_name }}"></span>{% endfor %}
+  {% for workspace in workspaces_with_workbenches %}{% for environment in workspace.workbenches %}{% if environment.is_in_progress %}<span class="in-progress-workbench"></span>{% endif %}{% endfor %}{% endfor %}
 </div>
 
 <script>
@@ -92,11 +93,15 @@
     });
 
     // Live updates via polling (no websockets). While any workflow is in
-    // progress, poll its status and refresh the cards when it finishes. This
-    // partial is re-rendered (and this script re-run) on each refresh, so the
-    // logic is wrapped in an IIFE to stay re-runnable, clears any previous
-    // poller, and only (re)starts one while work is in flight — when nothing is
-    // in progress we stop polling entirely (no load on the API/GCP).
+    // progress, poll its status and refresh the cards when it finishes. A
+    // workbench can also report progress on its own (for example "Starting"
+    // while its machine comes up) with no workflow behind it; then refresh the
+    // cards on the same interval instead. This partial is re-rendered (and this
+    // script re-run) on each refresh, so the logic is wrapped in an IIFE to stay
+    // re-runnable, clears any previous poller, and only (re)starts one while
+    // work is in flight — when nothing is in progress we stop polling entirely
+    // (no load on the API/GCP). At most one poller runs: a workflow poller
+    // where there is a workflow, otherwise the card refresh.
     (function () {
       if (window.environmentStatusPoll) {
         clearInterval(window.environmentStatusPoll);
@@ -108,14 +113,25 @@
         pollSettings.querySelectorAll(".in-progress-execution"),
         element => element.dataset.execution
       );
+      const inProgressWorkbenches = pollSettings.querySelectorAll(
+        ".in-progress-workbench"
+      ).length;
       const pollIntervalMs = parseInt(pollSettings.dataset.intervalMs, 10) || 30000;
 
-      if (inProgressExecutions.length === 0) return;
+      if (inProgressExecutions.length > 0) {
+        inProgressExecutions.forEach(pollExecutionStatus);
+        window.environmentStatusPoll = setInterval(function () {
+          if (isModalOpen) return;
+          inProgressExecutions.forEach(pollExecutionStatus);
+        }, pollIntervalMs);
+        return;
+      }
 
-      inProgressExecutions.forEach(pollExecutionStatus);
+      if (inProgressWorkbenches === 0) return;
+
       window.environmentStatusPoll = setInterval(function () {
         if (isModalOpen) return;
-        inProgressExecutions.forEach(pollExecutionStatus);
+        refreshCards();
       }, pollIntervalMs);
     })();
 </script>

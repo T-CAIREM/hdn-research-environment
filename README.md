@@ -52,11 +52,11 @@ database (not the host's development database):
 python manage.py test environment.tests.test_deployment_config environment.tests.test_services.CreateCloudIdentityTestCase --settings=<host_test_settings>
 ```
 
-The collaborator submit handlers also have dependency-free tests using Node.js
-18 or newer:
+The collaborator submit handlers and the environments panel's status poller also
+have dependency-free tests using Node.js 18 or newer:
 
 ```sh
-node --test environment/tests/test_collaborator_domains.cjs
+node --test environment/tests/test_collaborator_domains.cjs environment/tests/test_environment_poll.cjs
 ```
 
 # Publishing a new version
