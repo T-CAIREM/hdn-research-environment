@@ -92,16 +92,18 @@
       isModalOpen = false;
     });
 
-    // Live updates via polling (no websockets). While any workflow is in
-    // progress, poll its status and refresh the cards when it finishes. A
-    // workbench can also report progress on its own (for example "Starting"
-    // while its machine comes up) with no workflow behind it; then refresh the
-    // cards on the same interval instead. This partial is re-rendered (and this
-    // script re-run) on each refresh, so the logic is wrapped in an IIFE to stay
+    // Live updates via polling (no websockets). While anything on the page is
+    // in progress — a workflow, or a workbench reporting progress of its own
+    // such as "Starting" while its machine comes up — poll each workflow and
+    // refresh the cards on the interval. A workflow that has just finished
+    // refreshes the cards itself (with its outcome message), so on that tick we
+    // leave the refresh to it. This partial is re-rendered (and this script
+    // re-run) on each refresh, so the logic is wrapped in an IIFE to stay
     // re-runnable, clears any previous poller, and only (re)starts one while
     // work is in flight — when nothing is in progress we stop polling entirely
-    // (no load on the API/GCP). At most one poller runs: a workflow poller
-    // where there is a workflow, otherwise the card refresh.
+    // (no load on the API/GCP). One poller runs for both, so neither kind of
+    // marker can keep the other from making progress: a workflow whose status
+    // never becomes final cannot stop the cards from being refreshed.
     (function () {
       if (window.environmentStatusPoll) {
         clearInterval(window.environmentStatusPoll);
@@ -118,20 +120,19 @@
       ).length;
       const pollIntervalMs = parseInt(pollSettings.dataset.intervalMs, 10) || 30000;
 
-      if (inProgressExecutions.length > 0) {
-        inProgressExecutions.forEach(pollExecutionStatus);
-        window.environmentStatusPoll = setInterval(function () {
-          if (isModalOpen) return;
-          inProgressExecutions.forEach(pollExecutionStatus);
-        }, pollIntervalMs);
-        return;
-      }
+      if (inProgressExecutions.length === 0 && inProgressWorkbenches === 0) return;
 
-      if (inProgressWorkbenches === 0) return;
+      // A poll that fails leaves the refresh to carry the page.
+      const poll = execution => pollExecutionStatus(execution).catch(() => false);
 
+      // The cards were just rendered, so the first round only asks about the
+      // workflows; the cards are refreshed from the interval onwards.
+      inProgressExecutions.forEach(poll);
       window.environmentStatusPoll = setInterval(function () {
         if (isModalOpen) return;
-        refreshCards();
+        Promise.all(inProgressExecutions.map(poll)).then(function (finished) {
+          if (!finished.some(Boolean)) refreshCards();
+        });
       }, pollIntervalMs);
     })();
 </script>

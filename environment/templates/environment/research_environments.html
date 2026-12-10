@@ -140,7 +140,9 @@
        })
           .then(json => fetchNewCards())
           .then(html => {
-            $(".modal").on("hidden.bs.modal", (e) => {
+            // Once per dialog: a listener left behind by an earlier action
+            // would put that action's cards back on a later dialog close.
+            $(".modal").one("hidden.bs.modal", (e) => {
               if (html){
                 $("#environment-tabs").html(html);
               } else {
