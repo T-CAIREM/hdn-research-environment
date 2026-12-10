@@ -1,4 +1,4 @@
-"""Model export requests held for staff release: the requester's side, the
+"""File export requests held for staff release: the requester's side, the
 staff review pages, the in-portal notifications and the decision e-mail."""
 
 import json
@@ -1546,6 +1546,59 @@ class ExportSettingsHelpTestCase(TestCase):
         self.assertNotIn("waits for a staff member", text)
         self.assertIn("The download link is valid for 5 minutes.", text)
 
+    def test_an_api_that_accepts_every_file_type(self):
+        parsed = _parse_export_settings(
+            {
+                "enabled": True,
+                "allowed_extensions": [".pt", ".rds"],
+                "checked_extensions": [".pt", ".rds"],
+                "every_type_accepted": True,
+                "max_bytes": 100 * 1024**3,
+                "link_expiry_seconds": 14400,
+                "release_mode": "hold_all",
+            }
+        )
+        self.assertTrue(parsed.every_type_accepted)
+        self.assertEqual(parsed.checked_extensions, [".pt", ".rds"])
+
+    def test_an_api_that_does_not_report_the_new_fields(self):
+        """The fields are additive: without them the portal behaves as it did
+        before they existed."""
+        parsed = _parse_export_settings(
+            {
+                "enabled": True,
+                "allowed_extensions": [".pt", ".rds"],
+                "max_bytes": 5 * 1024**3,
+                "release_mode": "hold_all",
+            }
+        )
+        self.assertFalse(parsed.every_type_accepted)
+        # Every type it accepts is one it checks.
+        self.assertEqual(parsed.checked_extensions, parsed.allowed_extensions)
+
+    @override_settings(
+        CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
+    )
+    def test_settings_that_cannot_be_read_turn_download_off(self):
+        cache.delete(EXPORT_SETTINGS_CACHE_KEY)
+        self.addCleanup(cache.delete, EXPORT_SETTINGS_CACHE_KEY)
+        with patch("environment.api.get_export_settings", side_effect=OSError):
+            context = export_help_context()
+        self.assertFalse(context["export_enabled"])
+        self.assertFalse(context["export_every_type"])
+
+    def test_help_for_every_file_type(self):
+        text = self.help_for(
+            max_bytes=100 * 1024**3,
+            link_expiry_seconds=14400,
+            release_mode="hold_all",
+            checked_extensions=[".pt"],
+            every_type_accepted=True,
+        )
+        self.assertIn("Any file type, up to 100 GB per file.", text)
+        self.assertNotIn("Accepted formats", text)
+        self.assertIn("there is no automatic check", text)
+
 
 @skipIf(
     not settings.ENABLE_CLOUD_RESEARCH_ENVIRONMENTS,
@@ -2043,6 +2096,11 @@ FINDINGS = {
     "not_checkable": ("Could not be checked", "The file could not be checked."),
     "check_did_not_finish": ("Check did not finish", "The check did not finish."),
     "not_checked": ("Not checked", "No content check ran on this file."),
+    "no_checker_for_type": (
+        "No check for this type",
+        "There is no automatic check for this file type, so nothing has looked "
+        "at this file. Judging what it holds is entirely yours.",
+    ),
 }
 
 
@@ -2281,7 +2339,36 @@ class RequesterCopyTestCase(TestCase):
         )
         self.assertIn("held for a staff reviewer", help_text)
         self.assertIn("a file that holds data is not released", help_text)
-        self.assertIn("Save the model without its training data", help_text)
+        self.assertIn("save it without its training data", help_text)
+
+    def test_the_download_help_follows_every_file_type(self):
+        """With every file type accepted the help says so, and says which
+        types are checked automatically and that the rest are not."""
+        help_text = render_to_string(
+            "environment/_shared_bucket_download_help.html",
+            {
+                "export_enabled": True,
+                "export_formats": ".rds, .pkl",
+                "export_checked_formats": ".rds, .pkl",
+                "export_every_type": True,
+                "export_max_size": "100 GB",
+                "export_held": True,
+            },
+        )
+        self.assertIn("Any file type, up to 100 GB per file.", help_text)
+        self.assertNotIn("Accepted formats", help_text)
+        self.assertNotIn("its type must be one of the accepted formats", help_text)
+        self.assertIn("Some file types are also checked automatically", help_text)
+        self.assertIn("there is no automatic check", help_text)
+        self.assertIn("the reviewer judges the file on their own", help_text)
+        # The rule about data is unchanged.
+        self.assertIn(
+            "Downloading data (datasets, extracts or data derived from them) is "
+            "not permitted",
+            help_text,
+        )
+        self.assertIn("a file that holds data is not released", help_text)
+        self.assertIn("held for a staff reviewer", help_text)
 
     def test_the_requester_is_not_told_the_finding(self):
         content = self.requests_page(
@@ -2556,3 +2643,111 @@ class ExportPageLayoutTestCase(TestCase):
         self.assertIn(
             '<span class="text-muted">Not reported</span>', self.detail(history=None)
         )
+
+
+class NoCheckerForTypeTestCase(TestCase):
+    """A file type the workbench API has no automatic check for. The request
+    is held like any other and nothing automatic has looked at the file, so
+    the reviewer pages say exactly that and report no coverage."""
+
+    SENTENCE = (
+        "There is no automatic check for this file type, so nothing has looked "
+        "at this file. Judging what it holds is entirely yours."
+    )
+
+    def setUp(self):
+        self.staff = create_user("reviewer")
+        self.staff.user_permissions.add(
+            Permission.objects.get(
+                content_type__app_label="environment",
+                codename="review_model_exports",
+            )
+        )
+        self.client.force_login(self.staff)
+
+    def unchecked(self, **extra):
+        """The API's record for a file type it has no check for: no format,
+        no check summary, the not-checked outcome."""
+        data = record(
+            "pending_release",
+            filename="notes.txt",
+            object_name="runs/notes.txt",
+            format=None,
+            user_email="member@cloud.example.com",
+            check_summary=None,
+            check={
+                "mode": "advisory",
+                "advisory": True,
+                "finding": "no_checker_for_type",
+                "message": (
+                    "There is no automatic check for this file type, so nothing "
+                    "has looked at the file and judging what it holds is the "
+                    "reviewer's alone."
+                ),
+                "detail": None,
+                "runs_code_on_load": False,
+                "load_warning": None,
+            },
+        )
+        data.update(extra)
+        return data
+
+    def detail(self, **extra):
+        with patch(
+            "environment.api.get_export_review",
+            return_value=api_answer(200, self.unchecked(**extra)),
+        ):
+            return self.client.get(
+                reverse("export_review_detail", kwargs={"export_id": EXPORT_ID})
+            ).content.decode()
+
+    def queue(self):
+        with patch(
+            "environment.api.list_export_reviews",
+            return_value=api_answer(200, {"exports": [self.unchecked()]}),
+        ):
+            return self.client.get(reverse("export_review_queue")).content.decode()
+
+    def test_the_request_page_says_nothing_checked_it(self):
+        content = self.detail()
+        self.assertIn("Automatic check: No check for this type", content)
+        self.assertIn(self.SENTENCE, content)
+        # The judgement is the reviewer's, and the page says so twice over.
+        self.assertIn("Judge the content yourself before releasing it.", content)
+        # Nothing read the file, so there is no coverage to report either way.
+        self.assertNotIn('id="export-review-partial"', content)
+        self.assertNotIn('id="export-review-full"', content)
+        self.assertNotIn('id="export-review-coverage-unknown"', content)
+        self.assertNotIn("does not say how much of this file", content)
+
+    def test_the_format_row_says_the_type_was_not_identified(self):
+        content = self.detail()
+        self.assertIn("Not identified: no automatic check for this file type", content)
+
+    def test_the_queue_badges_it_and_reports_no_coverage(self):
+        content = self.queue()
+        self.assertIn("No check for this type", content)
+        self.assertIn("badge badge-warning", content)
+        self.assertNotIn("Coverage not reported", content)
+        self.assertNotIn("Checked in full", content)
+        self.assertNotIn("Partly checked", content)
+
+    def test_the_reviewer_can_still_release_or_deny(self):
+        content = self.detail()
+        self.assertIn('id="export-release-form"', content)
+        self.assertIn('id="export-deny-form"', content)
+        self.assertIn('id="export-inspect-form"', content)
+
+    def test_the_requester_is_not_told_the_finding(self):
+        user = create_user("member")
+        self.client.force_login(user)
+        with patch(
+            "environment.api.list_export_requests",
+            return_value=api_answer(200, {"exports": [self.unchecked()]}),
+        ):
+            content = self.client.get(
+                reverse("shared_bucket_export_requests")
+            ).content.decode()
+        self.assertIn("Waiting for release by staff", content)
+        self.assertNotIn("No check for this type", content)
+        self.assertNotIn("no automatic check", content)

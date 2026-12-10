@@ -1,4 +1,4 @@
-"""Pages for model export requests held for staff release.
+"""Pages for file export requests held for staff release.
 
 Requesters list their own requests, follow one while it is checked and
 copied for review (pages ask for its state now and then; nothing is held

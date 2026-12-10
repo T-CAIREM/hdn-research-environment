@@ -1,9 +1,11 @@
-"""Model export requests that wait for staff release.
+"""File export requests that wait for staff release.
 
-The workbench API checks every requested model file and, when it holds exports
-for review, copies the file for review in the background and issues no
-download link until a staff member releases the request. This module asks the
-API for a user's requests (all of them, or one while it is being checked and
+The workbench API checks every requested file whose type it has a check for
+and, when it holds exports for review, copies the file for review in the
+background and issues no download link until a staff member releases the
+request. A file type with no automatic check is held just the same, with
+nothing having looked at its content. This module asks the API for a user's
+requests (all of them, or one while it is being checked and
 copied) and for the link of a released one, carries the staff review calls,
 and tells users in the portal when a request of theirs is released, not
 released, or could not be copied for review; a reviewer's decision made in the
@@ -246,11 +248,20 @@ CHECK_LABELS = {
     "not_checkable": ("Could not be checked", "The file could not be checked."),
     "check_did_not_finish": ("Check did not finish", "The check did not finish."),
     "not_checked": ("Not checked", "No content check ran on this file."),
+    "no_checker_for_type": (
+        "No check for this type",
+        "There is no automatic check for this file type, so nothing has looked "
+        "at this file. Judging what it holds is entirely yours.",
+    ),
 }
 
+# Findings that mean nothing automatic looked at the file's content. For these
+# there is no coverage to report, so the coverage notices are left out.
+CHECK_NOTHING_RAN = ("not_checked", "no_checker_for_type")
+
 # The reviewer's cue for a finding: green when the checks found nothing, grey
-# when they did not look at the content, amber for anything else (a code we do
-# not know included).
+# when no check was asked for, amber for anything else (a file type with no
+# check, and a code we do not know, included).
 CHECK_TONES = {"passed": "success", "not_checked": "secondary"}
 
 # Said with every advisory finding: the check decided nothing.
@@ -621,7 +632,7 @@ def check_info(record: ExportRequest) -> dict:
     """
     check = record.check if isinstance(record.check, dict) else None
     if check is None:
-        return {"present": False}
+        return {"present": False, "nothing_ran": False}
     finding = text_of(check, "finding")
     message = text_of(check, "message")
     label, own_message = CHECK_LABELS.get(finding, (None, None))
@@ -638,6 +649,9 @@ def check_info(record: ExportRequest) -> dict:
         "detail": detail[:500] if detail else None,
         "style": f"alert-{tone}",
         "badge": f"badge-{tone}",
+        # Nothing automatic looked at the content, so there is no coverage to
+        # report and the pages leave the coverage notices out.
+        "nothing_ran": finding in CHECK_NOTHING_RAN,
         "advisory_note": CHECK_ADVISORY_NOTE,
         "runs_code_on_load": runs_code,
         "load_warning": (
