@@ -1,4 +1,4 @@
-// Follows a model export request while it is being checked and copied for
+// Follows a file export request while it is being checked and copied for
 // review: asks the portal for its state now and then, waiting longer each
 // time (10 seconds, growing to a minute), and stops when the request is no
 // longer being checked, when the portal says it is gone, after repeated

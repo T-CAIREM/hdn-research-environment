@@ -1,6 +1,6 @@
 {% extends "console/base_console.html" %}
 
-{% block title %}Model export request{% endblock %}
+{% block title %}Export request{% endblock %}
 
 {% block local_css %}
 <style>
@@ -13,7 +13,7 @@
 
 {% block content %}
 <div class="card mb-3">
-  <div class="card-header">Model export request</div>
+  <div class="card-header">Export request</div>
   <div class="card-body">
     <p><a href="{% url 'export_review_queue' %}">&larr; Back to the queue</a></p>
     {% if error %}
@@ -30,7 +30,9 @@
           {% if check.advisory %}<p class="mb-0">{{ check.advisory_note }}</p>{% endif %}
         </div>
       {% endif %}
-      {% if coverage.partial %}
+      {% if check.nothing_ran %}
+        {# Nothing automatic read the file, so there is no coverage to report. #}
+      {% elif coverage.partial %}
         <div class="alert alert-warning" role="alert" id="export-review-partial">
           <h6 class="alert-heading">Only partly checked automatically</h6>
           <p class="mb-1">The automatic checks did not read all of this file. Inspect the copy before releasing it.</p>
@@ -58,7 +60,7 @@
         <dt class="col-sm-3">Bucket</dt><dd class="col-sm-9">{{ record.bucket_name }}</dd>
         <dt class="col-sm-3">File</dt><dd class="col-sm-9">{{ record.object_name }}</dd>
         <dt class="col-sm-3">Size</dt><dd class="col-sm-9">{{ request_info.size_text }}</dd>
-        <dt class="col-sm-3">Format</dt><dd class="col-sm-9">{{ record.format|default:"" }}</dd>
+        <dt class="col-sm-3">Format</dt><dd class="col-sm-9">{% if record.format %}{{ record.format }}{% elif check.nothing_ran %}<span class="text-muted">Not identified: no automatic check for this file type</span>{% endif %}</dd>
         <dt class="col-sm-3">Generation</dt><dd class="col-sm-9">{{ record.object_generation|default:"" }}</dd>
         <dt class="col-sm-3">CRC32C / MD5</dt><dd class="col-sm-9"><code>{{ record.crc32c|default:"" }}</code> / <code>{{ record.md5_hash|default:"" }}</code></dd>
         <dt class="col-sm-3">In this state since</dt><dd class="col-sm-9">{{ record.state_changed_at|date:"j M Y, H:i"|default:"" }}</dd>

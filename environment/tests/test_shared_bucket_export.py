@@ -1,4 +1,4 @@
-"""Download (export) of model files from the shared-bucket file manager."""
+"""Download (export) of files from the shared-bucket file manager."""
 
 import json
 from unittest import skipIf
@@ -402,8 +402,8 @@ class RequestSharedBucketExportTestCase(TestCase):
         self.assertEqual(result.status, 422)
         self.assertEqual(
             result.message,
-            "This file could not be checked for export; contact support if it is "
-            "a model you need.",
+            "This file could not be checked for export; contact support if you "
+            "need it.",
         )
         self.assertNotIn("retry", export_result_payload(result)[0])
 

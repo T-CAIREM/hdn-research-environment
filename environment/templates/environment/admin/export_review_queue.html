@@ -1,6 +1,6 @@
 {% extends "console/base_console.html" %}
 
-{% block title %}Model export review{% endblock %}
+{% block title %}File export review{% endblock %}
 
 {% block local_css %}
 <style>
@@ -28,7 +28,7 @@
 
 {% block content %}
 <div class="card mb-3">
-  <div class="card-header">Model export review</div>
+  <div class="card-header">File export review</div>
   <div class="card-body">
     <form method="get" class="form-inline mb-3">
       <label for="export-review-state" class="mr-2 mb-0">Show</label>
@@ -84,7 +84,9 @@
                   {% if check.label %}<div><span class="badge {{ check.badge }}">{{ check.label }}</span></div>{% endif %}
                   {% if check.runs_code_on_load %}<div><span class="badge badge-danger">Runs code on load</span></div>{% endif %}
                 {% endwith %}
-                {% if item.coverage.partial %}
+                {% if item.check.nothing_ran %}
+                  {# Nothing automatic read the file: no coverage to report. #}
+                {% elif item.coverage.partial %}
                   <div><span class="badge badge-warning">Partly checked</span></div>
                 {% elif item.coverage.fully_checked %}
                   <div><span class="badge badge-success">Checked in full</span></div>

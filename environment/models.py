@@ -175,18 +175,22 @@ class VMInstance(models.Model):
 
 
 class ModelExportReview(models.Model):
-    """Carries the permission to review model export requests (no table).
+    """Carries the permission to review file export requests (no table).
 
     Grant `environment.review_model_exports` to a user or a group; the person
     must also be listed in the workbench API's MODEL_EXPORT_STAFF with the
     cloud identity email the portal sends for them.
+
+    The class name and the permission's codename are the names other things
+    are keyed on (migrations, granted permissions, the API's settings), so
+    they stay as they are; only the name a person reads is worded generally.
     """
 
     class Meta:
         managed = False
         default_permissions = ()
         permissions = [
-            ("review_model_exports", "Can review model export requests"),
+            ("review_model_exports", "Can review file export requests"),
         ]
 
 

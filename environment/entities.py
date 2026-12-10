@@ -1,5 +1,5 @@
 from datetime import datetime
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclasses_field
 from enum import Enum
 from typing import Iterable, List, Optional, Union
 
@@ -224,12 +224,21 @@ class SharedBucketObject:
 @dataclass
 class ExportSettings:
     enabled: bool
+    # The file types a client that reads only this field may offer: the ones
+    # an automatic check covers.
     allowed_extensions: List[str]
     max_bytes: int
     link_expiry_seconds: Optional[int] = None
     # "hold_all" (every export waits for staff release) or "auto"; None when
     # the API does not say. The portal follows each answer, not this value.
     release_mode: Optional[str] = None
+    # The file types an automatic content check covers. An API that does not
+    # report them leaves this as allowed_extensions.
+    checked_extensions: List[str] = dataclasses_field(default_factory=list)
+    # Whether a file of any type is accepted, those no automatic check covers
+    # included. An API that does not report it leaves this False, which is
+    # what every API before it meant.
+    every_type_accepted: bool = False
 
 
 @dataclass

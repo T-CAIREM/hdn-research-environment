@@ -2184,6 +2184,7 @@ def _fallback_export_settings() -> ExportSettings:
         enabled=False,
         allowed_extensions=list(DEFAULT_EXPORT_EXTENSIONS),
         max_bytes=DEFAULT_EXPORT_MAX_BYTES,
+        checked_extensions=list(DEFAULT_EXPORT_EXTENSIONS),
     )
 
 
@@ -2196,12 +2197,21 @@ def _parse_export_settings(data) -> Optional[ExportSettings]:
         return None
     expiry = data.get("link_expiry_seconds")
     release_mode = data.get("release_mode")
+    allowed = [str(extension) for extension in extensions]
+    # An API that does not report which types it checks reports only the list
+    # it accepts, and every type on it is checked.
+    checked = data.get("checked_extensions")
+    checked = [str(e) for e in checked] if isinstance(checked, list) else list(allowed)
     return ExportSettings(
         enabled=data.get("enabled") is True,
-        allowed_extensions=[str(extension) for extension in extensions],
+        allowed_extensions=allowed,
         max_bytes=max_bytes,
         link_expiry_seconds=expiry if isinstance(expiry, int) and expiry > 0 else None,
         release_mode=release_mode if release_mode in ("hold_all", "auto") else None,
+        checked_extensions=checked,
+        # Absent means no: every API before this field accepted a list of
+        # types and nothing else.
+        every_type_accepted=data.get("every_type_accepted") is True,
     )
 
 
@@ -2248,12 +2258,15 @@ def format_duration(seconds: Optional[int]) -> str:
 
 def export_help_context() -> dict:
     """Template values for the download help line, as the API reports them:
-    formats, size cap and link lifetime in force, and whether downloads wait
-    for staff release."""
+    which file types are accepted, which of them are checked automatically,
+    the size cap and link lifetime in force, and whether downloads wait for
+    staff release."""
     export_settings = get_export_settings()
     return {
         "export_enabled": export_settings.enabled,
         "export_formats": ", ".join(export_settings.allowed_extensions),
+        "export_checked_formats": ", ".join(export_settings.checked_extensions),
+        "export_every_type": export_settings.every_type_accepted,
         "export_max_size": format_byte_size(export_settings.max_bytes),
         "export_link_lifetime": format_duration(export_settings.link_expiry_seconds),
         "export_held": export_settings.release_mode == "hold_all",
@@ -2353,7 +2366,11 @@ def export_refusal_message(
 ) -> str:
     """The text shown to the user for a refusal code."""
     export_settings = export_settings or get_export_settings()
-    formats = ", ".join(export_settings.allowed_extensions)
+    # A file type is refused only where the accepted types are a list, and
+    # that list is the one an automatic check covers.
+    formats = ", ".join(
+        export_settings.checked_extensions or export_settings.allowed_extensions
+    )
     max_size = format_byte_size(export_settings.max_bytes)
     if code == "not_authorized":
         return "You do not have access to this bucket."
@@ -2369,7 +2386,7 @@ def export_refusal_message(
     if code == "signature_mismatch":
         return (
             "The file's content does not match its file type, so it cannot be "
-            "downloaded. Save the model in one of the accepted formats and try again."
+            "downloaded. Save the file in one of the accepted formats and try again."
         )
     if code == "content_refused":
         return (
@@ -2389,8 +2406,8 @@ def export_refusal_message(
         )
     if code == "not_checkable":
         return (
-            "This file could not be checked for export; contact support if it is "
-            "a model you need."
+            "This file could not be checked for export; contact support if you "
+            "need it."
         )
     if code == "validator_failed":
         return (
