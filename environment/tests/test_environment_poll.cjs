@@ -1,9 +1,11 @@
 // Run with: node --test environment/tests/test_environment_poll.cjs
 //
-// The environments panel's poller, as it ships: a workflow poller while a
-// workflow is in progress, otherwise a card refresh while a workbench reports
-// progress on its own ("Starting"), and no timer at all once nothing is in
-// progress. Only the browser boundary (document, timers, jQuery) is stubbed.
+// The environments panel's poller, as it ships: while anything on the page is
+// in progress -- a workflow, or a workbench reporting progress of its own
+// ("Starting") -- each workflow is polled and the cards are refreshed on the
+// interval, except on a tick where a workflow has just finished and refreshed
+// them itself. Nothing in progress: no timer at all. Only the browser boundary
+// (document, timers, jQuery) is stubbed.
 const assert = require("node:assert/strict");
 const { readFileSync } = require("node:fs");
 const { resolve } = require("node:path");
@@ -15,9 +17,13 @@ const source = readFileSync(
   "utf8"
 ).match(/<script>([\s\S]*?)<\/script>/)[1];
 
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
 // `state` is what the partial would render: one span per in-progress workflow,
 // one per workbench in progress, and the poll interval. Re-running the script
 // stands for the card swap, which re-renders this partial and re-runs it.
+// `state.finishing` names the workflows whose next poll answers "finished",
+// and `state.failing` those whose poll fails outright.
 function openPage(state) {
   const log = { polled: [], refreshed: [] };
   const timers = new Map();
@@ -55,8 +61,24 @@ function openPage(state) {
     clearInterval(id) {
       timers.delete(id);
     },
+    // Stands for the shipping pollExecutionStatus: it answers whether the
+    // workflow has finished and, when it has, refreshes the cards itself. The
+    // server drops a finished workflow from the refreshed cards, so the stub
+    // drops it from the rendered markers too.
     pollExecutionStatus(execution) {
       log.polled.push(execution);
+      if ((state.failing || []).includes(execution)) {
+        return Promise.reject(new Error("poll failed"));
+      }
+      const finished = (state.finishing || []).includes(execution);
+      return Promise.resolve().then(() => {
+        if (finished) {
+          state.executions = state.executions.filter((name) => name !== execution);
+          state.finishing = state.finishing.filter((name) => name !== execution);
+          context.refreshCards(execution);
+        }
+        return finished;
+      });
     },
     refreshCards(execution) {
       log.refreshed.push(execution);
@@ -76,73 +98,114 @@ function openPage(state) {
     context,
     render,
     intervals: () => Array.from(timers.values()).map((timer) => timer.intervalMs),
-    tick() {
+    async tick() {
       for (const timer of Array.from(timers.values())) timer.callback();
+      await settle();
     },
   };
 }
 
-test("a workbench starting through a workflow: the workflow is polled, once", () => {
+test("a workbench starting through a workflow: polled, then the cards refresh", async () => {
   const page = openPage({ executions: ["execution-1"], workbenches: 1 });
 
-  // Polled immediately, then on the interval -- and only one timer, so the
-  // workbench's own status adds no second loop.
+  // The cards were just rendered, so the first round only asks about the
+  // workflow -- and there is one timer, not one per kind of marker.
   assert.deepEqual(page.log.polled, ["execution-1"]);
+  assert.deepEqual(page.log.refreshed, []);
   assert.deepEqual(page.intervals(), [30000]);
 
-  page.tick();
-  assert.deepEqual(page.log.polled, ["execution-1", "execution-1"]);
-  assert.deepEqual(page.log.refreshed, []);
+  // The tick polls the workflow, then refreshes the cards because it has not
+  // finished; the refreshed cards re-arm the poller, whose first round asks
+  // about the still-unfinished workflow again.
+  await page.tick();
+  assert.deepEqual(page.log.polled, ["execution-1", "execution-1", "execution-1"]);
+  assert.deepEqual(page.log.refreshed, [undefined]);
   assert.deepEqual(page.intervals(), [30000]);
 });
 
-test("a workbench starting with no workflow: the cards refresh on the interval", () => {
-  const state = { executions: [], workbenches: 1 };
+test("a workflow that finishes refreshes the cards once, with its outcome", async () => {
+  const state = { executions: ["execution-1"], workbenches: 1, finishing: ["execution-1"] };
   const page = openPage(state);
+  await settle();
+
+  // The immediate poll finds it finished and refreshes the cards with its
+  // outcome; the refreshed cards no longer carry that workflow.
+  assert.deepEqual(page.log.refreshed, ["execution-1"]);
+  assert.deepEqual(state.executions, []);
+
+  // The workbench is still starting, so the status refresh carries on.
+  await page.tick();
+  assert.deepEqual(page.log.refreshed, ["execution-1", undefined]);
+  assert.deepEqual(page.intervals(), [30000]);
+});
+
+test("no refresh on the tick a workflow finishes: it refreshes the cards itself", async () => {
+  const state = { executions: ["execution-1"], workbenches: 1 };
+  const page = openPage(state);
+
+  state.finishing = ["execution-1"];
+  await page.tick();
+  // Exactly one refresh for that tick, carrying the finished workflow.
+  assert.deepEqual(page.log.refreshed, ["execution-1"]);
+});
+
+test("a workbench starting with no workflow: the cards refresh on the interval", async () => {
+  const page = openPage({ executions: [], workbenches: 1 });
 
   assert.deepEqual(page.log.polled, []);
   assert.deepEqual(page.intervals(), [30000]);
 
-  page.tick();
+  await page.tick();
   assert.deepEqual(page.log.refreshed, [undefined]);
-  assert.deepEqual(page.log.polled, []);
 
   // Still starting after the swap: one timer, no pile-up over many refreshes.
-  for (let i = 0; i < 4; i++) page.tick();
+  for (let i = 0; i < 4; i++) await page.tick();
   assert.equal(page.log.refreshed.length, 5);
   assert.deepEqual(page.intervals(), [30000]);
 });
 
-test("the workflow finishes while the workbench is still starting", () => {
-  const state = { executions: ["execution-1"], workbenches: 1 };
+test("a workflow that never finishes cannot stop the cards from refreshing", async () => {
+  // The page carries a workflow marker whose status never becomes final.
+  const state = { executions: ["never-finishes"], workbenches: 1 };
   const page = openPage(state);
 
-  // What pollExecutionStatus does on a finished workflow: refresh the cards.
-  // The refreshed partial no longer carries the workflow, only the workbench.
-  state.executions = [];
-  page.context.refreshCards("execution-1");
+  await page.tick();
+  assert.deepEqual(page.log.refreshed, [undefined]);
 
+  // Even once no workbench is in progress, the page keeps refreshing while it
+  // believes a workflow is in flight, so a card that changes is picked up.
+  state.workbenches = 0;
+  await page.tick();
+  assert.deepEqual(page.log.refreshed, [undefined, undefined]);
   assert.deepEqual(page.intervals(), [30000]);
-  page.tick();
-  assert.deepEqual(page.log.refreshed, ["execution-1", undefined]);
-  assert.deepEqual(page.log.polled, ["execution-1"]);
 });
 
-test("the workbench becomes running: polling stops", () => {
+test("a failed poll does not stop the refresh", async () => {
+  const page = openPage({
+    executions: ["execution-1"],
+    workbenches: 1,
+    failing: ["execution-1"],
+  });
+
+  await page.tick();
+  assert.deepEqual(page.log.refreshed, [undefined]);
+});
+
+test("the workbench becomes running: polling stops", async () => {
   const state = { executions: [], workbenches: 1 };
   const page = openPage(state);
 
   state.workbenches = 0;
-  page.tick();
+  await page.tick();
 
   assert.deepEqual(page.log.refreshed, [undefined]);
   assert.deepEqual(page.intervals(), []);
 
-  page.tick();
+  await page.tick();
   assert.equal(page.log.refreshed.length, 1);
 });
 
-test("nothing in progress: no timer at all", () => {
+test("nothing in progress: no timer at all", async () => {
   const page = openPage({ executions: [], workbenches: 0 });
 
   assert.deepEqual(page.intervals(), []);
@@ -150,34 +213,34 @@ test("nothing in progress: no timer at all", () => {
   assert.deepEqual(page.log.refreshed, []);
 });
 
-test("two workbenches starting: one refresh loop, until the last one settles", () => {
+test("two workbenches starting: one refresh loop, until the last one settles", async () => {
   const state = { executions: [], workbenches: 2 };
   const page = openPage(state);
 
   assert.deepEqual(page.intervals(), [30000]);
-  page.tick();
+  await page.tick();
   assert.equal(page.log.refreshed.length, 1);
 
   state.workbenches = 1;
-  page.tick();
+  await page.tick();
   assert.equal(page.log.refreshed.length, 2);
   assert.deepEqual(page.intervals(), [30000]);
 
   state.workbenches = 0;
-  page.tick();
+  await page.tick();
   assert.equal(page.log.refreshed.length, 3);
   assert.deepEqual(page.intervals(), []);
 });
 
-test("an open dialog defers the refresh instead of swapping the cards", () => {
+test("an open dialog defers the refresh instead of swapping the cards", async () => {
   const page = openPage({ executions: [], workbenches: 1 });
 
   page.context.isModalOpen = true;
-  page.tick();
+  await page.tick();
   assert.deepEqual(page.log.refreshed, []);
 
   page.context.isModalOpen = false;
-  page.tick();
+  await page.tick();
   assert.deepEqual(page.log.refreshed, [undefined]);
 });
 
