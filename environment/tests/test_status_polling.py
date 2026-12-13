@@ -5,6 +5,7 @@ comes up -- with no workflow behind it. The page's script needs a marker for
 that, or the cards stand still until the page is reloaded by hand.
 """
 
+import re
 from unittest import skipIf
 from unittest.mock import patch
 
@@ -115,6 +116,42 @@ class InProgressWorkbenchMarkerTestCase(TestCase):
             ]
         )
         self.assertEqual(rendered.count(WORKBENCH_MARKER), 2)
+
+
+@skipIf(
+    not settings.ENABLE_CLOUD_RESEARCH_ENVIRONMENTS,
+    "Research environments are disabled",
+)
+class EnvironmentTabsRefreshTestCase(TestCase):
+    """What the page relies on when it swaps the refreshed partial in."""
+
+    def render(self):
+        return render_to_string(
+            "environment/_environment_tabs.html",
+            {
+                "workspaces_with_workbenches": [make_workspace([make_workbench()])],
+                "shared_workspaces": [],
+                "billing_accounts_list": [],
+                "billing_account_id_to_name_map": {},
+                "workflows": [],
+            },
+        )
+
+    def test_partial_binds_no_document_listeners(self):
+        # The partial's script runs again on every refresh, so listeners on
+        # the document belong to the page, which binds them once.
+        rendered = self.render()
+        self.assertNotIn("bs.modal", rendered)
+        self.assertNotIn("addEventListener", rendered)
+
+    def test_every_tab_link_names_a_pane(self):
+        # The page keeps the person on their tab by matching the active
+        # link's href to a pane's id in the refreshed partial.
+        rendered = self.render()
+        links = re.findall(r'data-toggle="tab"\s+href="#([\w-]+)"', rendered)
+        panes = re.findall(r'class="tab-pane[^"]*"\s+id="([\w-]+)"', rendered)
+        self.assertEqual(links, ["environments", "bucket_sharing", "billing_accounts"])
+        self.assertEqual(panes, links)
 
 
 @skipIf(
