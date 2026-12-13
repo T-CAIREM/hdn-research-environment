@@ -47,28 +47,87 @@
 
 {% block main_view %}
   <script>
-    function refreshCards(executionId) {
-        fetchNewCards(executionId)
-        .then(html => {
-          if (html) {
-              $("#environment-tabs").html(html);
-            };
-         });
+    // Swaps in freshly rendered cards. The partial always renders the first
+    // tab as the active one, so the tab the person is on is put back, and so
+    // is the focus if it was on an element the new cards also carry. This
+    // runs before the browser next draws, so the page neither flickers nor
+    // loses its scroll position to a shorter tab.
+    function replaceCards(html) {
+        const activeTab = $("#environment-tabs .nav-link.active").attr("href");
+        const focused = document.activeElement;
+        const focusedId = focused && $(focused).closest("#environment-tabs").length ? focused.id : "";
+        $("#environment-tabs").html(html);
+        const $tab = $("#environment-tabs .nav-link").filter((i, link) => $(link).attr("href") === activeTab);
+        if ($tab.length && !$tab.hasClass("active")) {
+            $("#environment-tabs .nav-link.active").removeClass("active").attr("aria-selected", "false");
+            $tab.addClass("active").attr("aria-selected", "true");
+            $("#environment-tabs .tab-pane.active").removeClass("show active");
+            $("#environment-tabs").find(activeTab).addClass("show active");
+        }
+        const toFocus = focusedId && document.getElementById(focusedId);
+        if (toFocus) toFocus.focus({ preventScroll: true });
     }
+
+    // The action dialogs live inside the cards, so a swap while one is open
+    // would take it off the page and leave its backdrop behind. A refresh
+    // therefore waits for the dialog to close, and one runs at a time: a
+    // refresh asked for while one is on its way is covered by it, unless it
+    // carries a finished workflow's outcome, which then follows it.
+    let refreshInFlight = false;
+    let refreshPending = false;
+
+    function refreshCards(executionId) {
+        if (executionId) cardToRefresh = executionId;
+        if (isModalOpen || (refreshInFlight && cardToRefresh)) {
+            refreshPending = true;
+            return;
+        }
+        if (refreshInFlight) return;
+        const execution = cardToRefresh;
+        cardToRefresh = "";
+        refreshPending = false;
+        refreshInFlight = true;
+        fetchNewCards(execution)
+        .then(html => {
+            if (!html) return;
+            if (isModalOpen) {
+                // A dialog opened while the cards were on their way.
+                cardToRefresh = cardToRefresh || execution;
+                refreshPending = true;
+                return;
+            }
+            replaceCards(html);
+        })
+        .catch(() => {})
+        .then(() => {
+            refreshInFlight = false;
+            if (refreshPending) refreshCards();
+        });
+    }
+
+    $(document).on("show.bs.modal", ".modal", function () {
+        isModalOpen = true;
+    });
+
+    $(document).on("hidden.bs.modal", ".modal", function () {
+        isModalOpen = false;
+        if (refreshPending) refreshCards();
+    });
+
+    // Polling pauses while the browser tab is hidden; coming back catches up.
+    document.addEventListener("visibilitychange", function () {
+        if (!document.hidden && window.environmentStatusTick) {
+            window.environmentStatusTick();
+        }
+    });
 
     function pollExecutionStatus(executionId) {
         const pollUrl = `{% url "check_execution_status" %}?execution_resource_name=${encodeURIComponent(executionId)}`;
         return fetch(pollUrl)
         .then(response => response.json())
         .then(({ finished }) => {
-            if (finished) {
-                // Defer the swap if a modal is open; it runs on modal close.
-                if (isModalOpen) {
-                    cardToRefresh = executionId;
-                } else {
-                    refreshCards(executionId);
-                }
-            }
+            // Shows the outcome; refreshCards holds it while a dialog is open.
+            if (finished) refreshCards(executionId);
             return finished;
         });
     }
@@ -144,7 +203,7 @@
             // would put that action's cards back on a later dialog close.
             $(".modal").one("hidden.bs.modal", (e) => {
               if (html){
-                $("#environment-tabs").html(html);
+                replaceCards(html);
               } else {
                 // The cards were not replaced, so the button is still on the page.
                 setActionButtonLoading(button, false);
