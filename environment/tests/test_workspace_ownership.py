@@ -10,8 +10,10 @@ import json
 from unittest import skipIf
 from unittest.mock import MagicMock, patch
 
+import requests
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.contrib.messages import get_messages
 from django.test import RequestFactory, TestCase
 from django.urls import reverse
 
@@ -337,6 +339,24 @@ class WorkspaceActionsTestCase(ListsAndApiMixin, TestCase):
         )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(self.mock_workspaces.call_count, 1)
+
+    def test_creation_stops_if_either_workspace_list_is_unavailable(self):
+        url = reverse(
+            "create_research_environment", kwargs={"workspace_id": OWN_WORKSPACE}
+        )
+        for fetch in (self.mock_workspaces, self.mock_shared_workspaces):
+            with self.subTest(fetch=fetch), patch.object(
+                fetch, "side_effect", requests.exceptions.ConnectionError()
+            ):
+                response = self.client.post(url)
+                self.assertRedirects(
+                    response,
+                    reverse("research_environments"),
+                    fetch_redirect_response=False,
+                )
+                messages = [str(m) for m in get_messages(response.wsgi_request)]
+                self.assertIn(ownership.LISTS_UNAVAILABLE_MESSAGE, messages)
+                self.assertEqual(self.called_api(), [])
 
     def test_json_workbench_creation_is_for_an_owned_workspace(self):
         response = self.send(

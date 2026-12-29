@@ -1,6 +1,7 @@
 from unittest import skipIf
 from unittest.mock import patch
 
+import requests
 from django.conf import settings
 from django.test import TestCase, override_settings
 from django.urls import reverse
@@ -163,6 +164,32 @@ class ResearchEnvironmentsApiFailureTestCase(TestCase):
 
         # The polling JS keeps the current cards when the refresh is not ok.
         self.assertEqual(response.status_code, 503)
+
+    def test_workspace_timeout_degrades_the_page_and_returns_503_on_refresh(self):
+        billing_accounts = [{"id": "b-1", "name": "Billing One"}]
+        with (
+            patch("environment.export_requests.notify_decisions_if_enabled"),
+            patch(
+                "environment.api.get_workspace_list",
+                side_effect=requests.exceptions.ReadTimeout("internal-host"),
+            ),
+            patch("environment.services.get_shared_workspaces_list", return_value=[]),
+            patch(
+                "environment.services.get_billing_accounts_list",
+                return_value=billing_accounts,
+            ),
+        ):
+            response = self.client.get(reverse("research_environments"))
+            partial = self.client.get(reverse("research_environments_partial"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["workspaces_with_workbenches"], [])
+        self.assertEqual(response.context["billing_accounts_list"], billing_accounts)
+        messages = [str(m) for m in response.context["messages"]]
+        self.assertTrue(any("Could not load your workspaces" in m for m in messages))
+        self.assertNotIn("internal-host", " ".join(messages))
+        self.assertEqual(partial.status_code, 503)
+        self.assertNotIn(b"internal-host", partial.content)
 
 
 @skipIf(

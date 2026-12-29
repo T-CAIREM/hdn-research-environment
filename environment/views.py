@@ -3,6 +3,7 @@ import json
 import re
 from collections import namedtuple
 
+import requests
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
@@ -111,6 +112,9 @@ def _section_or_default(future, default):
         return future.result(), None
     except (GetAvailableEnvironmentsFailed, GetBillingAccountsListFailed) as error:
         return default, error
+    except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+        # Transport errors can include the internal URL in their message.
+        return default, "The service is temporarily unavailable. Please try again."
 
 
 @require_GET
@@ -328,8 +332,15 @@ def create_research_environment(request, workspace_id):
         shared_workspaces_list_feature = executor.submit(
             ownership.shared_workspaces, request
         )
-    workspaces_list = workspaces_list_future.result()
-    shared_workspaces = shared_workspaces_list_feature.result()
+    workspaces_list, workspaces_error = _section_or_default(workspaces_list_future, [])
+    shared_workspaces, shared_error = _section_or_default(
+        shared_workspaces_list_feature, []
+    )
+    if workspaces_error or shared_error:
+        # Creation requires both the owned workspaces and the shared bucket choices.
+        messages.error(request, ownership.LISTS_UNAVAILABLE_MESSAGE)
+        return redirect("research_environments")
+
     shared_buckets = services.get_shared_buckets(shared_workspaces)
 
     available_workspaces = list(
